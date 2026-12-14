@@ -22,6 +22,7 @@ final class Guide extends View {
     private final Shader strip = new LinearGradient(0,510,0,720,0x00101b2b,0xed050e1a,Shader.TileMode.CLAMP);
     private final Path triangle = new Path();
     private float sy;
+    private final String appName;
 
     int mode;
     boolean menu, badge, alternate;
@@ -33,7 +34,8 @@ final class Guide extends View {
         this.list = list;
         setFocusable(true);
         setFocusableInTouchMode(true);
-        setContentDescription("简看电视。按上下键换台，按确定键打开选台菜单。");
+        appName = tv.getTitle().toString();
+        setContentDescription(appName + "。按上下键换台，按确定键打开选台菜单。");
     }
     private void rect(Canvas c,float x,float y,float w,float h,float radius,int color) {
         paint.setColor(color);
@@ -134,7 +136,7 @@ final class Guide extends View {
         grad(c,panel,0,0,500,720);
         grad(c,fade,500,0,630,720);
         logo(c,77,64,.80f);
-        start(c,"简看电视",112,64,34,WHITE,true);
+        start(c,appName,112,64,34,WHITE,true);
         text(c,clock.format(new Date()),450,65,26,LIGHT,false,Paint.Align.RIGHT);
         rect(c,TAB_LEFT,107,TAB_WIDTH,57,15,0xff081726);
         float tabWidth = (float)TAB_WIDTH/list.groups();

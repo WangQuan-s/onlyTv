@@ -1,6 +1,7 @@
 """Rebuild a signed, aligned universal Android TV APK on Windows with JDK 17."""
 from pathlib import Path
 import os, subprocess as sp, secrets, zipfile, shutil, hashlib
+from xml.etree import ElementTree
 
 ROOT=Path(__file__).resolve().parents[1]
 os.chdir(ROOT)
@@ -38,9 +39,10 @@ def build():
         if password.exists():raise Exception('Signing key missing. Restore it before updating an existing install.')
         password.write_text(secrets.token_hex(32),encoding='ascii')
         run(jdk/'keytool.exe','-genkeypair','-storetype','PKCS12','-keystore',key,'-alias','jiankan',
-            '-keyalg','RSA','-keysize','3072','-validity','14500','-dname','CN=JianKan TV',
+            '-keyalg','RSA','-keysize','3072','-validity','14500','-dname','CN=onlyTv',
             '-storepass:file',password)
-    apkfile=ROOT/'JianKanTV.apk'
+    version=ElementTree.parse('app/AndroidManifest.xml').getroot().attrib['{http://schemas.android.com/apk/res/android}versionName']
+    apkfile=ROOT/f'onlyTv-{version}.apk'
     sign=[jdk/'java.exe','-jar',bt/'lib/apksigner.jar']
     run(*sign,'sign','--ks',key,'--ks-pass','file:'+str(password),'--v4-signing-enabled','false',
         '--out', out/'signed.apk',out/'aligned.apk')

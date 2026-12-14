@@ -20,5 +20,5 @@ for name,w,h in [('icon',256,256),('banner',320,180)]:
     else:
         mark(d,160,60,36)
         font=ImageFont.truetype('C:/Windows/Fonts/msyhbd.ttc',scale*43)
-        d.text(box(160,129),'简看电视',font=font,fill='#ffffff',anchor='mm')
+        d.text(box(160,129),'onlyTv',font=font,fill='#ffffff',anchor='mm')
     img.resize((w,h),Image.Resampling.LANCZOS).save(res/(name+'.png'))

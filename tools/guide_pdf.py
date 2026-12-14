@@ -25,12 +25,12 @@ assert 48<=len(channels)<=54
 has_local=len(channels)>48
 out=root/'output'/'pdf'
 out.mkdir(parents=True,exist_ok=True)
-filename=out/'简看电视-大字频道表.pdf'
+filename=out/'onlyTv-大字频道表.pdf'
 for key,path in [('normal','msyh.ttc'),('bold','msyhbd.ttc')]:
     pm.registerFont(TTFont(key,'C:/Windows/Fonts/'+path,subfontIndex=0))
 c=Canvas(str(filename),pagesize=A4)
-c.setTitle('简看电视  |  大字频道表与遥控器用法')
-c.setAuthor('简看电视')
+c.setTitle('onlyTv  |  大字频道表与遥控器用法')
+c.setAuthor('onlyTv')
 w,h=A4
 navy='#102A43'
 teal='#005B68'
@@ -50,7 +50,7 @@ def line(x,y,x2,y2,col,thick=1):
     c.setStrokeColor(HexColor(col))
     c.line(x,h-y,x2,h-y2)
 c.drawImage(str(root/'app/res/drawable-nodpi/icon.png'),27,h-69,42,42,mask='auto')
-txt(81,59,'简看电视',28,navy,True)
+txt(81,59,'onlyTv',28,navy,True)
 txt(w-27,58,'遥控器和频道表',19,teal,True,'right')
 line(28,82,w-28,82,navy,1.8)
 for i,(button,action) in enumerate([
@@ -101,7 +101,7 @@ p=PdfReader(str(filename))
 assert len(p.pages)==1
 text=p.pages[0].extract_text()
 assert '按上下键换台' in text and '低延迟' not in text
-assert all(x in text for x in ['简看电视','上 / 下','体育赛事','青海卫视','陕西卫视'])
+assert all(x in text for x in ['onlyTv','上 / 下','体育赛事','青海卫视','陕西卫视'])
 if has_local:
     assert '湖南台' in text and all(a[0] in text for a in channels[48:])
 print(filename,filename.stat().st_size)

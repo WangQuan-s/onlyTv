@@ -9,7 +9,7 @@ root = Path(__file__).resolve().parents[1]
 adb = [str(root/'.tools/platform-tools/adb.exe'),'-P','5049','-s','emulator-5578']
 assert sp.check_output(adb+['shell','getprop','ro.kernel.qemu']).strip()==b'1'
 assert 'cn.jiankan.livetv' in sp.check_output(adb+['shell','dumpsys','window','windows']).decode(errors='ignore')
-out = root/'build'/'smoke'/hashlib.sha256((root/'JianKanTV.apk').read_bytes()).hexdigest()[:10]
+out = root/'build'/'smoke'/hashlib.sha256((root/'onlyTv-1.5.1.apk').read_bytes()).hexdigest()[:10]
 out.mkdir(parents=True,exist_ok=True)
 rows=[r for r in csv.reader((root/'app/assets/channels.tsv').open(encoding='utf-8'),delimiter='\t') if r and r[0] not in ('[satellite]','[hunan]')]
 def screenshot():

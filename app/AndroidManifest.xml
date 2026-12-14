@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="cn.jiankan.livetv" android:versionCode="6" android:versionName="1.5">
+    package="cn.jiankan.livetv" android:versionCode="7" android:versionName="1.5.1">
     <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="35" />
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-feature android:name="android.hardware.touchscreen" android:required="false"/>
     <uses-feature android:name="android.hardware.faketouch" android:required="false"/>
     <uses-feature android:name="android.software.leanback" android:required="false"/>
-    <application android:label="简看电视" android:banner="@drawable/banner" android:icon="@drawable/icon"
+    <application android:label="onlyTv" android:banner="@drawable/banner" android:icon="@drawable/icon"
         android:allowBackup="false" android:hardwareAccelerated="true" android:supportsRtl="false"
         android:usesCleartextTraffic="false" android:theme="@style/ScreenTheme"
         android:enableOnBackInvokedCallback="false">

@@ -32,18 +32,15 @@ def wait(name):
             return
         if time.perf_counter()-begin>88:raise RuntimeError('Inspect '+name)
         time.sleep(.7)
-def install(version):
-    apk=root/('JianKanTV-'+version+'.apk')
-    if version=='1.5' and not apk.exists():
-        apk=root/'JianKanTV.apk'
+def install(apk):
     res=adb('install','-r',str(apk))
     assert b'Success' in res,res
     print('Installed',apk.name,flush=True)
 if '--upgrade' in sys.argv:
-    install('1.4')
+    install(root/sys.argv[sys.argv.index('--upgrade')+1])
     start()
     wait('before')
-install('1.5')
+install(root/'onlyTv-1.5.1.apk')
 start()
 time.sleep(1)
 shot('loading')

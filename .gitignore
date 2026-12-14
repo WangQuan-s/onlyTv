@@ -17,7 +17,7 @@ node_modules/
 output/*
 !output/pdf/
 output/pdf/*
-!output/pdf/简看电视-大字频道表.pdf
+!output/pdf/onlyTv-大字频道表.pdf
 *.pyc
 __pycache__/
 official/

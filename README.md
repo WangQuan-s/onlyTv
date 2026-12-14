@@ -1,8 +1,8 @@
-# 简看电视 · JianKanTV
+# onlyTv
 
 给长辈用的 Android 电视直播应用。第一次打开播放央视一套，以后自动回到上次看过的频道。用方向键和确定键就能选台，无需数字键或手动选择画质。
 
-**[下载 1.5 安装包](https://github.com/WangQuan-s/JianKanTV/releases/download/v1.5/JianKanTV-1.5.apk)**　·　[查看发布说明](https://github.com/WangQuan-s/JianKanTV/releases/tag/v1.5)　·　[打印大字频道表（A4）](output/pdf/简看电视-大字频道表.pdf)
+**[下载 onlyTv 1.5.1 安装包](https://github.com/WangQuan-s/onlyTv/releases/download/v1.5.1/onlyTv-1.5.1.apk)**　·　[查看最新发布](https://github.com/WangQuan-s/onlyTv/releases/latest)　·　[打印大字频道表（A4）](output/pdf/onlyTv-大字频道表.pdf)
 
 ## 用遥控器看电视
 
@@ -15,15 +15,17 @@
 | 关掉频道表 | 按返回键 |
 | 退出应用 | 全屏时连续按两次返回键 |
 
-1.5 版收录 **54 个频道入口**。01 到 18 为央视一至十七套及央视 5+，19 到 48 为 30 个卫视频道，49 到 54 为湖南电影、湖南电视剧、湖南经视、湖南都市、湖南娱乐和金鹰卡通。湖南卫视在「卫视」分类的第 21 台。
+共收录 **54 个频道入口**。01 到 18 为央视一至十七套及央视 5+，19 到 48 为 30 个卫视频道，49 到 54 为湖南电影、湖南电视剧、湖南经视、湖南都市、湖南娱乐和金鹰卡通。湖南卫视在「卫视」分类的第 21 台。
 
 ## 安装与更新
 
-1. 下载 `JianKanTV-1.5.apk`，只把这个文件复制到 U 盘。
+1. 下载 `onlyTv-1.5.1.apk`，只把这个文件复制到 U 盘。
 2. 在支持安装 APK 的电视或电视盒子上，用文件管理器打开 U 盘，选择安装包并按提示安装。已安装本项目同签名旧版时可以直接更新。
-3. 电视联网后打开「简看电视」。频道表可以按 A4 纵向打印，放在遥控器旁边。
+3. 电视联网后打开「onlyTv」。频道表可以按 A4 纵向打印，放在遥控器旁边。
 
-最低系统版本为 Android 5.0。实际播放还需要支持现代网页视频的 Android System WebView 和视频解码能力。已在 Android TV 13 模拟器上测试，尚未在华为智慧屏真机上验证安装、声音和长时间播放。
+1.5.1 更换了应用名称和桌面横幅，沿用 1.5 的包名和签名。已安装本项目 1.5 版的用户无需卸载，覆盖更新可保留上次收看的频道。
+
+最低系统版本为 Android 5.0。实际播放还需要支持现代网页视频的 Android System WebView 和视频解码能力。1.5 版已在 Android TV 13 模拟器上测试，尚未在华为智慧屏真机上验证安装、声音和长时间播放。
 
 **华为智慧屏**的安装方式取决于型号和系统版本，请先查看华为的[第三方应用安装说明](https://consumer.huawei.com/cn/support/content/zh-cn01089258/)及[HarmonyOS 5.0 及以上机型说明](https://consumer.huawei.com/cn/support/content/zh-cn16073219/)。支持 U 盘安装的机型可在「媒体中心 → U 盘 → 文件」里打开 APK。系统不支持外部 APK 时，可使用兼容的安卓电视盒。
 
@@ -49,7 +51,7 @@ python tools/get_sdk.py
 python tools/build.py
 ```
 
-第一个脚本下载并校验 Android SDK 35 构建依赖。第二个脚本编译应用并验证签名，生成 `JianKanTV.apk`。首次构建会在 `local-keys/` 生成自己的签名材料。请单独备份，勿上传或分享。自行构建的 APK 与发布版签名不同，无法直接覆盖安装发布版。
+第一个脚本下载并校验 Android SDK 35 构建依赖。第二个脚本编译应用并验证签名，生成带版本号的 `onlyTv-1.5.1.apk`。首次构建会在 `local-keys/` 生成自己的签名材料。请单独备份，勿上传或分享。自行构建的 APK 与发布版签名不同，无法直接覆盖安装发布版。
 
 ### 测试
 
