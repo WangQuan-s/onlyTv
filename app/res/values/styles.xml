@@ -1,0 +1,9 @@
+<resources>
+    <style name="ScreenTheme" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowFullscreen">true</item>
+        <item name="android:windowBackground">#0c1623</item>
+        <item name="android:colorAccent">#FFCE64</item>
+        <item name="android:navigationBarColor">#000000</item>
+        <item name="android:windowNoTitle">true</item>
+    </style>
+</resources>

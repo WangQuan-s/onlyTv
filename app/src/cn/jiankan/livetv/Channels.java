@@ -1,0 +1,87 @@
+package cn.jiankan.livetv;
+
+import java.io.*;
+import java.util.*;
+
+final class Channels {
+    static final class Station {
+        final int no;
+        final String name, detail;
+        final String[] pages;
+        Station(int no, String[] parts) {
+            this.no = no;
+            name = parts[0];
+            detail = parts[1];
+            pages = Arrays.copyOfRange(parts, 2, parts.length);
+            if (pages.length == 0) throw new IllegalArgumentException("Channel missing an address");
+            for (String url: pages) {
+                if (!url.startsWith("https://")) throw new IllegalArgumentException(url);
+            }
+        }
+        String number() { return (no < 10 ? "0" : "") + no; }
+        String label() { return name + (detail.isEmpty() ? "" : "  " + detail); }
+        boolean isHdPage(int page) {
+            return no == 1 && pages[page].startsWith("https://www.yangshipin.cn/tv/home?");
+        }
+        int preferredPage(int previous, boolean coolingDown) {
+            if (no == 1 && !coolingDown) {
+                for (int i=0; i<pages.length; i++) if (isHdPage(i)) return i;
+            }
+            return wrap(previous,pages.length);
+        }
+    }
+    private final List<Station> items = new ArrayList<>();
+    private final int[] starts, saved;
+    int current, cursor;
+    Channels(InputStream data, int initial) throws IOException {
+        int satellite = -1, hunan = -1;
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(data,"UTF-8"))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (line.trim().isEmpty()) continue;
+                if (line.equals("[satellite]")) {
+                    if (satellite >= 0 || items.isEmpty()) throw new IOException("Invalid satellite group");
+                    satellite = items.size();
+                    continue;
+                }
+                if (line.equals("[hunan]")) {
+                    if (hunan >= 0 || satellite < 0 || items.size() <= satellite)
+                        throw new IOException("Invalid Hunan group");
+                    hunan = items.size();
+                    continue;
+                }
+                items.add(new Station(items.size()+1, line.split("\\t")));
+            }
+        }
+        if (satellite < 0 || satellite >= items.size()) throw new IOException("Invalid channel groups");
+        starts = hunan >= 0 && hunan < items.size()
+            ? new int[] {0, satellite, hunan} : new int[] {0, satellite};
+        saved = starts.clone();
+        select(initial >= 0 && initial < items.size() ? initial : 0);
+    }
+    int count() { return items.size(); }
+    Station at(int index) { return items.get(index); }
+    int groups() { return starts.length; }
+    int group() {
+        int g = groups()-1;
+        while (cursor < starts[g]) g--;
+        return g;
+    }
+    int first() { return starts[group()]; }
+    int limit() {
+        int next = group()+1;
+        return next < groups() ? starts[next] : count();
+    }
+    static int wrap(int i, int n) { return (i%n+n)%n; }
+    int stepped(int delta) { return wrap(current+delta,count()); }
+    void select(int i) {
+        current = cursor = i;
+        saved[group()] = i;
+    }
+    void browse(int delta) {
+        cursor = first() + wrap(cursor - first() + delta, limit() - first());
+        saved[group()] = cursor;
+    }
+    void showGroup(int number) { cursor = saved[Math.max(0,Math.min(groups()-1,number))]; }
+    int top(int rows) { return Math.max(first(),Math.min(cursor-(rows-1)/2,limit()-rows)); }
+}

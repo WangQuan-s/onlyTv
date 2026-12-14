@@ -1,0 +1,13 @@
+* text=auto
+*.java text eol=lf
+*.js text eol=lf
+*.cjs text eol=lf
+*.py text eol=lf
+*.tsv text eol=lf
+*.xml text eol=lf
+*.md text eol=lf
+*.ps1 text eol=crlf
+*.png binary
+*.pdf binary
+# Preserve the exact bytes packaged by AAPT for the bundled web player.
+/app/assets/* -text !eol

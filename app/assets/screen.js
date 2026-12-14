@@ -1,0 +1,284 @@
+(function (task) {
+  // Ask the broadcaster's player to play inline. Do not extract media URLs.
+  if (!document.body) return -1;
+  if (location.protocol !== 'https:' || location.hostname !== task.host) return -1;
+  var mango = task.host === 'www.mgtv.com';
+  var ysp = location.hostname === 'www.yangshipin.cn';
+  var cctv = location.hostname === 'tv.cctv.com';
+  var one = task.name === 'CCTV1' && (ysp || cctv);
+  // The CCTV page may explicitly say this programme is unavailable instead
+  // of creating a video element. No amount of buffering will resolve that.
+  if (one && cctv && !task.playing &&
+      (document.body.innerText || '').indexOf('暂不支持播放该时段内容') >= 0) return -8;
+  var migu = location.hostname === 'www.miguvideo.com';
+  if (location.hostname === 'www.gstv.com.cn') {
+    // The broadcaster opens the events tab first. Use the public TV tab.
+    if (!window.__jkTvTab) {
+      var tabs = document.querySelectorAll('a, button, span, li, div, p');
+      for (var j = 0; j < tabs.length; j++) {
+        if (tabs[j].textContent.trim() === '电视' && tabs[j].offsetWidth) {
+          window.__jkTvTab = true;
+          tabs[j].click();
+          break;
+        }
+      }
+      return -1;
+    }
+  }
+  // A channel click can update the title and URL while the old video still plays.
+  // Accept it only after the player has replaced or reset the media as well.
+  var state = window.__jkSwitch;
+  if (!state || state.id !== task.id) {
+    if (state && state.release) state.release();
+    state = window.__jkSwitch = {id:task.id, clicked:false, tab:false, reset:false};
+  }
+  // A live manifest can extend beyond downloaded frames. Never cross a hole
+  // or treat the forward buffer as a measurement of broadcast wall-clock lag.
+  function containingEnd(ranges, t) {
+    if (ranges) for (var i=0; i<ranges.length; i++) {
+      var end = ranges.end(i);
+      if (isFinite(end) && ranges.start(i) <= t && t < end) return end;
+    }
+    return -1;
+  }
+  function followLive(video) {
+    var now = performance.now(), t = video.currentTime;
+    var s = state.live;
+    if (!s || s.video !== video) {
+      if (state.release) state.release();
+      s = state.live = {video:video, start:now, moves:0, stable:0, until:0, lastMove:-1};
+      state.release = function () {
+        try {
+          if (s.raised && video.playbackRate === s.raised) video.playbackRate = 1;
+        } catch (unsupported) {}
+        s.raised = 0;
+        s.stable = 0;
+        s.rebuilding = 0;
+      };
+    }
+    var edge = containingEnd(video.seekable,t);
+    var loaded = containingEnd(video.buffered,t);
+    // Some players expose Infinity, others (notably Yangshipin) grow
+    // duration and seekable.end together. Fixed-duration replay is excluded.
+    var live = video.duration === Infinity ||
+      (ysp && isFinite(video.duration) && Math.abs(video.duration-edge) < 0.25);
+    var elapsed = (now-s.at)/1000, delta = t-s.last;
+    var advancing = elapsed > 0 && elapsed < 7 && delta > 0.5*elapsed && delta < 1.4*elapsed;
+    if (!live || edge < 0 || edge < s.edge || !advancing) {
+      s.moves = 0;
+      s.lastMove = -1;
+    } else if (edge > s.edge+0.25) {
+      s.moves++;
+      s.lastMove = now;
+    }
+    s.last = t; s.at = now; s.edge = edge;
+    var room = Math.min(edge,loaded)-t;
+    // Prefer the HD stream. A single dip or a small live offset shouldn't
+    // interrupt the programme. Only give up when the published window
+    // repeatedly runs well ahead of the frames the TV can actually download.
+    if (task.autoHd && ysp && live && now-s.start >= 20000) {
+      if (!s.samples || !advancing) s.samples = [];
+      s.samples.push(s.lastMove >= 0 && now-s.lastMove <= 8500 && loaded >= 0 &&
+        edge-t >= 13 && edge-loaded >= 6 ? 1 : 0);
+      if (s.samples.length > 5) s.samples.shift();
+      if (s.samples.length === 5 && s.samples.reduce(function(a,b){return a+b;},0) >= 4) {
+        state.release();
+        return true;
+      }
+    }
+    // If delivery has already fallen behind, let the normal player rebuild
+    // its buffer before trying again. Never spend the last segment to catch up.
+    if (elapsed > 0 && (room < 2 || !advancing)) s.until = Math.max(s.until,now+90000);
+    if (!live || !advancing || room < 5 || video.readyState < 3 ||
+        video.seeking || video.ended || (video.playbackRate !== 1 && video.playbackRate !== s.raised) ||
+        s.lastMove < 0 || now-s.lastMove > 8500) {
+      state.release();
+      return;
+    }
+    // A brief startup dip previously blocked all catch-up for 90s, even
+    // after the connection recovered. Require 12s of uninterrupted headroom
+    // and two more live updates, then leave extra reserve on this one seek.
+    var recovered = false;
+    if (now < s.until) {
+      if (!one || !ysp || s.caught || now-s.start >= 75000 || room < 10) {
+        state.release();
+        return;
+      }
+      if (!s.rebuilding) {
+        s.rebuilding = now;
+        s.rebuildMoves = s.moves;
+      }
+      if (now-s.rebuilding < 12000 || s.moves-s.rebuildMoves < 2 ||
+          room < 14 || edge-loaded > 0.5) return;
+      recovered = true;
+    }
+    s.stable++;
+    if (!recovered && (s.stable < 2 || (video.duration !== Infinity && s.moves < 2))) return;
+    // CCTV-1 may take over 20s to publish the two updates needed to
+    // distinguish a live stream from replay. Give it one longer opportunity
+    // to catch up. Only seek through downloaded, contiguous frames.
+    var startup = now-s.start < (one ? 40000 : 16000) && !s.caught;
+    var reserve = recovered ? 10 : one && cctv ? 7.5 : 8;
+    // On the HD feed, keep the seek cooldown but allow a short period of
+    // gentle catch-up if the player keeps filling its buffer. At most ~1.2s
+    // can be reclaimed this way. The low-buffer guard above always wins.
+    var coast = one && ysp && s.caught && now < s.seekAfter;
+    if (recovered || (startup && room >= reserve+3) || (room >= 20 && !coast)) {
+      state.release();
+      s.caught = true;
+      s.seekAfter = now+60000;
+      s.until = one && ysp && !recovered ? now+10000 : s.seekAfter;
+      video.currentTime = t+room-reserve;
+      s.last = video.currentTime;
+    } else if (coast) {
+      if (now >= s.seekAfter-20000) {
+        if (s.raised) state.release();
+      } else if (room >= 8 && !s.raised && video.playbackRate === 1) {
+        video.playbackRate = 1.04;
+        s.raised = video.playbackRate;
+      }
+    } else if (s.raised === 1.04) {
+      state.release();
+    } else if (room >= 10 && edge-t >= 12 && !s.raised && video.playbackRate === 1) {
+      video.playbackRate = 1.03;
+      s.raised = video.playbackRate;
+    } else if (room < 7 || edge-t < 9) {
+      state.release();
+    }
+  }
+  function targetName(row) {
+    if (!row) return '';
+    if (mango) {
+      var name = row.querySelector('.name');
+      return name ? (name.title || name.textContent).trim() : '';
+    }
+    var span = row.querySelector('span');
+    return span && span.firstChild ? span.firstChild.textContent.trim() : '';
+  }
+  function selectRow(row, video) {
+    state.clicked = true;
+    state.previous = video;
+    if (video) {
+      video.muted = true;
+      var reset = function () {
+        state.reset = true;
+        video.removeEventListener('emptied',reset);
+        video.removeEventListener('loadstart',reset);
+      };
+      video.addEventListener('emptied',reset);
+      video.addEventListener('loadstart',reset);
+    }
+    row.click();
+    return -3;
+  }
+  if (ysp || mango) {
+    var panel = document.querySelector(mango ? '.live-channel .channels' : '.tv-main-con-r');
+    var screen = document.querySelector(mango ? '.live-channel .player-container .player' : '.tv-main-con-l-vid');
+    var vid = screen && screen.querySelector('video');
+    var selected = panel && panel.querySelector(mango ? '.channel.selected' : '.tvSelect');
+    var same = targetName(selected) === task.name;
+    var pidOk = !ysp || location.search.slice(1).split('&').indexOf('pid=' + task.pid) >= 0;
+    if (!same || !pidOk) {
+      if (vid) vid.muted = true;
+      if (state.ready) {
+        if (state.release) state.release();
+        return -2;
+      }
+      if (!panel || state.clicked || (ysp && !task.fast)) return -3;
+      // A broken default station should not block the other channels.
+      if (mango && (!vid || !selected)) {
+        if (!state.listSince) state.listSince = Date.now();
+        if (Date.now() - state.listSince < 900) return -3;
+      }
+      var rows = panel.querySelectorAll(mango ? '.list a.channel' : '.tv-main-con-r-list-left > div');
+      for (var k=0;k<rows.length;k++) {
+        if (targetName(rows[k]) === task.name) return selectRow(rows[k],vid);
+      }
+      if (ysp && !state.tab) {
+        var groups = panel.querySelectorAll('.tv-main-con-r-tab-img');
+        var tab = groups[task.name.indexOf('CCTV')===0 ? 0 : 1];
+        if (!tab) return -4;
+        state.tab = true;
+        tab.click();
+      }
+      return -3;
+    }
+    if (state.clicked && state.previous === vid && !state.reset) return -3;
+    if (state.clicked && (state.reset || (vid && state.previous !== vid))) state.previous = null;
+    if (state.clicked && state.previous && !vid) return -3;
+  }
+  var holder = mango ? screen : document.querySelector(ysp ? '.tv-main-con-l-vid' :
+     (cctv ? '#player' : '.xgplayer, .prism-player, .video-js, .dplayer, .ckplayer, .jwplayer, .vcp-player, .live-player'));
+  // On CCTV-1 the matching title and pid above confirm a loaded HD page
+  // even when the broadcaster is still building its video element.
+  var waiting = one && ysp ? -7 : -1;
+  if ((ysp || mango || cctv) && !holder) return waiting;
+  if (location.hostname === 'www.sxrtv.com') holder = document.getElementById('showplayerbox');
+  var videoRoot = holder ? (holder.shadowRoot || holder) : document;
+  var videos = videoRoot.querySelectorAll('video');
+  // Avoid forcing the TV browser to recalculate layout for a single player.
+  var v = videos.length === 1 ? videos[0] : null, size = -1;
+  for (var i = 0; videos.length > 1 && i < videos.length; i++) {
+    var a = videos[i], rect = a.getBoundingClientRect();
+    var weight = rect.width * rect.height + (a.paused ? 0 : 1000000);
+    if (weight > size) { size = weight; v = a; }
+  }
+  if (!v) {
+    if (state.release) state.release();
+    return waiting;
+  }
+  if (migu && !v.videoWidth) return -1;
+  if (!holder) holder = v.parentElement === document.body ? v : v.parentElement;
+  if (!document.getElementById('jiankan-tv-size')) {
+    var style = document.createElement('style');
+    style.id = 'jiankan-tv-size';
+    style.textContent =
+      'html,body{margin:0!important;padding:0!important;overflow:hidden!important;background:black!important}' +
+      '[data-jiankan-screen]{position:fixed!important;top:0!important;left:0!important;height:100vh!important;width:100vw!important;max-width:none!important;max-height:none!important;min-width:0!important;min-height:0!important;margin:0!important;padding:0!important;z-index:2147483647!important;background:#000!important;transform:none!important}' +
+      '.tv-main-con-l-vid>div,.tv-main-con-l-vid .c-container,.tv-main-con-l-vid .video-con,#player>div{width:100%!important;height:100%!important}' +
+      '[data-jiankan-video]{width:100%!important;height:100%!important;object-fit:contain!important;max-height:none!important;max-width:none!important}';
+    document.head.appendChild(style);
+    window.scrollTo(0, 0);
+  }
+  if (!holder.hasAttribute('data-jiankan-screen')) {
+    holder.setAttribute('data-jiankan-screen','');
+    if (location.hostname === 'www.gstv.com.cn' || migu || mango) {
+      // Place the player above the fixed site navigation, keeping player controls intact.
+      for (var parent = holder.parentElement; parent && parent !== document.body; parent = parent.parentElement) {
+        if (getComputedStyle(parent).position === 'static') parent.style.position = 'relative';
+        parent.style.setProperty('z-index','2147483647','important');
+      }
+    }
+    window.dispatchEvent(new Event('resize'));
+  }
+  if (!v.hasAttribute('data-jiankan-video')) {
+    v.setAttribute('data-jiankan-video','');
+    v.setAttribute('playsinline','');
+  }
+  // Some station sites initialise a player muted even when the TV allows autoplay.
+  if (v.muted) v.muted = false;
+  if (v.paused && !v.ended && !v.error && (v.currentSrc || v.src) &&
+      (!state.playAt || Date.now() - state.playAt >= 1200)) {
+    state.playAt = Date.now();
+    var p = v.play();
+    if (p && p.catch) p.catch(function () {});
+  }
+  if ((v.error || v.paused || v.readyState < 3 || v.seeking) && state.release) {
+    state.release();
+    state.live.until = performance.now()+90000;
+  }
+  if (v.error) return -2;
+  if (v.paused || v.readyState < 2 || !v.videoWidth)
+    // On older televisions loading metadata and decoding can take longer
+    // than selecting a station. Never restart after the new media is bound.
+    return v.currentSrc || v.src || v.readyState >= 1 ? -5 : waiting;
+  state.ready = true;
+  var current = Math.round(v.currentTime * 1000);
+  if (task.playing && v.readyState >= 3 && !v.seeking) {
+    // A broadcaster may restrict seeking. Its normal playback always wins.
+    try { if (followLive(v)) return -6; } catch (ignored) {
+      if (state.release) state.release();
+    }
+  }
+  return current;
+})
