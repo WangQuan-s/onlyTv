@@ -14,13 +14,24 @@ final class LivePlayer {
     interface Listener {
         void onLoading(int source, boolean backup);
         void onPlaying(int source);
+        void onRestoring();
         void onFailure(boolean engineMissing);
     }
     private final FrameLayout layer;
     private final String probe;
     private final Listener listener;
     private final DirectPlayer direct;
-    private boolean nativeActive;
+    private boolean nativeActive, holding, retriedDirect;
+    private long directSince, heldSince;
+    private Runnable transfer;
+    private static final long STABLE_MS = 120000;
+    private static void timing(String message) {
+        if (Log.isLoggable("OnlyTvTiming",Log.DEBUG)) Log.d("OnlyTvTiming",message);
+    }
+    boolean hasNativePicture() { return nativeActive && direct.hasPicture(); }
+    boolean holding() { return holding; }
+    boolean keepPicture(long offlineMs) { return nativeActive && direct.keepPicture(offlineMs); }
+
     private final Handler timer = new Handler(Looper.getMainLooper());
     private WebView view;
     private final GuidePage preview;
@@ -81,10 +92,15 @@ final class LivePlayer {
 
     // Invalidate outstanding callbacks immediately, but keep an active TV page
     // through the short D-pad repeat window. Never keep two players running.
-    void prepare() {
+    void prepare(Channels.Station selected) {
         ++generation;
-        if (nativeActive) stop();
         timer.removeCallbacksAndMessages(null);
+        // Keep a working channel during web page preparation only. It is
+        // released before we allow the next player to fetch video.
+        if (transfer != null) preview.clear();
+        transfer = null;
+        holding = hasNativePicture() && (selected == station || GuidePage.slow(selected));
+        if (nativeActive && !holding) stop();
         if (view == null) return;
         String host = Uri.parse(station.pages[source]).getHost();
         if (!playing || (!YSP.equals(host) && !MANGO.equals(host) && !CCTV.equals(host))) {
@@ -96,7 +112,6 @@ final class LivePlayer {
     }
     private static String channelLabel(Channels.Station item) {
         if (item.no == 18) return "CCTV5+";
-        if (item.no == 16) return "CCTV16-HD";
         if (item.no <= 17) return "CCTV"+item.no;
         return "东南卫视".equals(item.name) ? "福建东南卫视" : item.name;
     }
@@ -108,20 +123,38 @@ final class LivePlayer {
         this.layer = layer;
         this.probe = probe;
         this.listener = listener;
-        preview = new GuidePage(layer.getContext());
+        preview = new GuidePage(layer);
         direct = new DirectPlayer(layer, new DirectPlayer.Listener() {
             @Override public void onPlaying() {
+                directSince = SystemClock.elapsedRealtime();
                 listener.onPlaying(-1);
             }
-            @Override public void onFailed() {
+            @Override public void onFailed(boolean temporary) {
                 nativeActive = false;
+                if (holding) {
+                    holding = false;
+                    // Never reconnect the old channel over a pending selection.
+                    if (transfer != null) transfer.run();
+                    return;
+                }
                 preview.clear();
+                if (temporary && (!retriedDirect || SystemClock.elapsedRealtime()-directSince >= STABLE_MS)) {
+                    retriedDirect = true;
+                    nativeActive = true;
+                    timing("native reconnect " + station.no);
+                    listener.onRestoring();
+                    direct.start(station,null,true);
+                    return;
+                }
                 launch(false);
             }
         });
     }
     void stop() {
         ++generation;
+        if (transfer != null) preview.clear();
+        transfer = null;
+        holding = false;
         if (nativeActive) direct.stop();
         nativeActive = false;
         pausedAt = 0;
@@ -160,6 +193,7 @@ final class LivePlayer {
         return selected.isHdPage(hd) && canReuse(selected,hd);
     }
     void browse(Channels.Station item) {
+        if (transfer != null) return; // Closing the menu must not abort a confirmed selection.
         // Prepare Mango only while browsing its group from a native channel.
         if (!nativeActive || item == null || item.directUrl != null) {
             preview.clear();
@@ -167,8 +201,34 @@ final class LivePlayer {
         }
         preview.focus(item.pages[0]);
     }
-    void tune(Channels.Station selected, int preferred) {
+    void tune(Channels.Station selected, int preferred, OpeningPlaylist opening) {
         int choice = Channels.wrap(preferred,selected.pages.length);
+        if (opening != null && (holding || !opening.matches(selected.directUrl))) {
+            opening.cancel();
+            opening = null;
+        }
+        if (holding && selected == station) {
+            holding = false;
+            preview.clear();
+            timing("hold cancel " + station.no);
+            listener.onPlaying(-1);
+            return;
+        }
+        if (holding) {
+            final int id = generation;
+            heldSince = SystemClock.elapsedRealtime();
+            timing("hold start " + selected.no);
+            transfer = () -> {
+                if (id != generation || transfer == null) return;
+                timing("hold end " + selected.no);
+                transfer = null;
+                stop();
+                tune(selected,choice,null);
+            };
+            timer.postDelayed(transfer,5500);
+            preview.prepare(selected.pages[choice], transfer);
+            return;
+        }
         boolean keep = canReuse(selected,choice);
         boolean resumeBackup = keep && selected == station && choice == source;
         if (!keep) stop();
@@ -181,9 +241,13 @@ final class LivePlayer {
             preview.clear();
             if (keep) stop();
             playing = false;
+            retriedDirect = false;
             nativeActive = true;
-            direct.start(station);
-        } else launch(keep);
+            direct.start(station,opening,false);
+        } else {
+            if (opening != null) opening.cancel();
+            launch(keep);
+        }
     }
     private void next() {
         stop();
@@ -230,12 +294,12 @@ final class LivePlayer {
         final Uri entry = Uri.parse(url);
         final String host = entry.getHost();
         GuidePage.Ready ready = keep ? null : preview.take(url);
-        final TvPage startup = !keep && YSP.equals(host) && attempt < station.pages.length
+        final TvPage startup = ready == null && !keep && YSP.equals(host) && attempt < station.pages.length
             ? TvPage.begin(url, DESKTOP + "120.0.0.0 Safari/537.36") : null;
         startingPage = startup;
         inPage = keep;
-        fromGuide = ready != null;
-        autoHd = station.isHdPage(source) && station.pages.length > 1 && attempt == 0;
+        fromGuide = ready != null && !ready.confirmed;
+        autoHd = station.no == 1 && station.isHdPage(source) && station.pages.length > 1 && attempt == 0;
         selectionStart = SystemClock.elapsedRealtime();
         trace(fromGuide ? "prepared" : keep ? "reuse" : "open");
         if (SHANXI.equals(host) && attempt == 0) retryStartup = true;
@@ -297,7 +361,7 @@ final class LivePlayer {
             s.setLoadWithOverviewMode(false);
             if (ready == null) desktopAgent(s,host);
             view.setWebChromeClient(new WebChromeClient());
-            layer.addView(view,new FrameLayout.LayoutParams(-1,-1));
+            if (view.getParent() == null) layer.addView(view,new FrameLayout.LayoutParams(-1,-1));
         }
         // The opaque loading guide covers the page until frames advance.
         // Keep the underlying WebView drawable while the decoder starts.
@@ -339,7 +403,8 @@ final class LivePlayer {
         });
         if (ready != null) ready.activate();
         else if (!keep) view.loadUrl(url);
-        lastMotion = SystemClock.elapsedRealtime();
+        // The preparation phase is part of the original startup budget.
+        lastMotion = ready != null && ready.confirmed ? heldSince : SystemClock.elapsedRealtime();
         timer.postDelayed(tick,keep ? 0 : 150);
     }
     private void reopen(int id) {
@@ -358,13 +423,9 @@ final class LivePlayer {
             // Give an attached decoder time to render. Don't wait out an
             // empty HD page when CCTV-1 has an independent backup.
             long startLimit = START_TIMEOUT_MS;
-            boolean dual = (station.no == 1 || station.no == 16) && station.pages.length > 1;
-            // A slow but correctly selected Olympic channel can take over
-            // 20s to decode. Cut short only a page with no sign of progress.
-            if (station.no == 16 && dual && attempt == 0 && !attached && !pageReady)
-                startLimit = 22000;
+            boolean dual = station.no == 1 && station.pages.length > 1;
             if (station.no == 43 && retryStartup && !attached) startLimit = 10000;
-            if (station.no == 1 && dual) {
+            if (dual) {
                 if (attempt == 0) startLimit = attached ? 18000 : pageReady ? 15500 : 10500;
                 else if (retryStartup && attempt == 1) startLimit = attached ? 24000 : 16000;
                 if (sawFrame) startLimit = 5000;
@@ -420,6 +481,18 @@ final class LivePlayer {
                         return;
                     }
                     errors = t == -2 ? errors+1 : 0;
+                    // The web player may replace its video element or recover
+                    // between polls. Let it try before rebuilding the page.
+                    if (playing && t == -11) {
+                        timer.removeCallbacks(this);
+                        timer.postDelayed(this,1000);
+                        return;
+                    }
+                    if (playing && t == -12) {
+                        trace("ended or failed");
+                        failed(id);
+                        return;
+                    }
                     if (errors >= 4) {
                         if (inPage && !playing) reopen(id); else failed(id);
                         return;

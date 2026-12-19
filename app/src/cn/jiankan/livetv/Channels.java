@@ -29,6 +29,9 @@ final class Channels {
             }
         }
         String number() { return (no < 10 ? "0" : "") + no; }
+        // Existing installations use the original zero-based channel number
+        // for last, recent and page preferences. Never persist a row index.
+        int savedId() { return no - 1; }
         String label() { return name + (detail.isEmpty() ? "" : "  " + detail); }
         boolean isHdPage(int page) {
             return no == 1 && pages[page].startsWith("https://www.yangshipin.cn/tv/home?");
@@ -43,12 +46,16 @@ final class Channels {
     private final List<Station> items = new ArrayList<>();
     private final int[] starts, saved;
     int current, cursor;
-    Channels(InputStream data, int initial) throws IOException {
-        int satellite = -1, hunan = -1;
+    Channels(InputStream data, int savedId) throws IOException {
+        int satellite = -1, hunan = -1, nextNumber = 1;
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(data,"UTF-8"))) {
             String line;
             while ((line = reader.readLine()) != null) {
                 if (line.trim().isEmpty()) continue;
+                if (line.equals("[skip="+nextNumber+"]")) {
+                    nextNumber++;
+                    continue;
+                }
                 if (line.equals("[satellite]")) {
                     if (satellite >= 0 || items.isEmpty()) throw new IOException("Invalid satellite group");
                     satellite = items.size();
@@ -60,17 +67,26 @@ final class Channels {
                     hunan = items.size();
                     continue;
                 }
-                items.add(new Station(items.size()+1, line.split("\\t")));
+                if (line.startsWith("[") || nextNumber > 99) throw new IOException("Invalid channel number or section");
+                items.add(new Station(nextNumber++, line.split("\\t")));
             }
         }
         if (satellite < 0 || satellite >= items.size()) throw new IOException("Invalid channel groups");
         starts = hunan >= 0 && hunan < items.size()
             ? new int[] {0, satellite, hunan} : new int[] {0, satellite};
         saved = starts.clone();
-        select(initial >= 0 && initial < items.size() ? initial : 0);
+        select(Math.max(0, indexOfNumber(savedId+1)));
     }
     int count() { return items.size(); }
     Station at(int index) { return items.get(index); }
+    int indexOfNumber(int number) {
+        for (int i=0; i<items.size(); i++) if (at(i).no == number) return i;
+        return -1;
+    }
+    String invalidNumber(int number) {
+        int last = at(count()-1).no;
+        return number > 0 && number <= last ? "没有 " + number + " 台" : "请输入 1 到 " + last;
+    }
     int groups() { return starts.length; }
     int group() {
         int g = groups()-1;

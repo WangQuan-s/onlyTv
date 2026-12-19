@@ -15,17 +15,22 @@ final class ChannelMenu {
         this.channels = channels;
         for (String field : saved.split(",")) {
             try {
-                int i = Integer.parseInt(field);
+                int i = channels.indexOfNumber(Integer.parseInt(field)+1);
                 if (valid(i) && !history.contains(i)) history.add(i);
                 if (history.size() == ROWS) break;
             } catch (NumberFormatException ignored) {}
         }
-        if (valid(last)) remember(last);
+        int index = channels.indexOfNumber(last+1);
+        if (valid(index)) remember(index);
     }
 
     private boolean valid(int index) { return index >= 0 && index < channels.count(); }
     int last() { return history.isEmpty() ? -1 : history.get(0); }
     int returnTo() { return last() == channels.current ? -1 : last(); }
+    int previous() {
+        for (int index : history) if (index != channels.current) return index;
+        return -1;
+    }
 
     // On a slow restore there is no pending switch to cancel. Offer the
     // most recently watched native station, without changing the history.
@@ -44,7 +49,7 @@ final class ChannelMenu {
         StringBuilder result = new StringBuilder();
         for (int item : history) {
             if (result.length() != 0) result.append(',');
-            result.append(item);
+            result.append(channels.at(item).savedId());
         }
         return result.toString();
     }

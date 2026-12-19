@@ -29,8 +29,8 @@ def build(test_network=False):
         sources.append(Path('tests/fixtures/NetworkState.java'))
         xml=manifest.read_text(encoding='utf-8')
         manifest=out/'AndroidManifest.xml'
-        manifest.write_text(xml.replace('android:versionName="1.9"', 'android:versionName="1.9-test"'),encoding='utf-8')
-        if 'android:versionName="1.9-test"' not in manifest.read_text(encoding='utf-8'):
+        manifest.write_text(xml.replace('android:versionName="1.15"', 'android:versionName="1.15-test"'),encoding='utf-8')
+        if 'android:versionName="1.15-test"' not in manifest.read_text(encoding='utf-8'):
             raise ValueError('Update emulator test version before use')
     run(bt/'aapt2.exe','compile','--dir','app/res','-o',out/'res.zip')
     run(bt/'aapt2.exe','link','-I',platform,'--manifest',manifest,'-A','app/assets',

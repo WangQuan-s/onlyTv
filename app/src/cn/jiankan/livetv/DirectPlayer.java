@@ -15,21 +15,22 @@ import androidx.media3.common.MimeTypes;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
 import androidx.media3.common.VideoSize;
-import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.exoplayer.DefaultLoadControl;
-import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.hls.HlsMediaSource;
+import androidx.media3.exoplayer.hls.playlist.HlsPlaylistTracker;
+import androidx.media3.datasource.HttpDataSource;
 import androidx.media3.exoplayer.source.MediaSource;
 
 /** One player at a time. All state transitions are serialized on the UI thread. */
 final class DirectPlayer {
     interface Listener {
         void onPlaying();
-        void onFailed();
+        void onFailed(boolean transientFailure);
     }
 
     private static final long START_MS = 4400;
+    private static final long DECODER_GRACE_MS = 1600;
     private static final long STALL_MS = 7000;
     private final FrameLayout layer;
     private final Listener listener;
@@ -40,15 +41,24 @@ final class DirectPlayer {
         this.listener = listener;
     }
 
-    void start(Channels.Station station) {
+    void start(Channels.Station station, OpeningPlaylist opening, boolean restoring) {
         stop();
         Session session = new Session();
         current = session;
         try {
-            session.begin(station);
+            session.begin(station,opening,restoring);
         } catch (RuntimeException | LinkageError unavailable) {
             session.fail();
         }
+    }
+
+    boolean hasPicture() { return current != null && current.playing; }
+
+    boolean keepPicture(long offlineMs) {
+        if (!hasPicture()) return false;
+        current.speed.pauseCatchUp();
+        return LivePace.keepPicture(offlineMs,current.player.getTotalBufferedDuration(),
+            SystemClock.elapsedRealtime()-current.motion);
     }
 
     void stop() {
@@ -59,6 +69,9 @@ final class DirectPlayer {
 
     private final class Session implements TextureView.SurfaceTextureListener, Player.Listener {
         private final Handler ui = new Handler(Looper.getMainLooper());
+        // The incoming page is prepared underneath. Keep its UI out of
+        // the letterbox bars of 4:3 and other non-widescreen broadcasts.
+        private final FrameLayout picture = new FrameLayout(layer.getContext());
         private final TextureView screen = new TextureView(layer.getContext());
         private long motion = SystemClock.elapsedRealtime();
         private long previous = Long.MIN_VALUE;
@@ -66,19 +79,28 @@ final class DirectPlayer {
         private float aspect;
         private ExoPlayer player;
         private Surface surface;
+        private OpeningPlaylist playlist;
+        private GuardedSpeed speed;
+        private long bufferingSince = -1;
 
-        void begin(Channels.Station station) {
+        void begin(Channels.Station station, OpeningPlaylist opening, boolean restoring) {
+            playlist = opening != null ? opening : new OpeningPlaylist(station.directUrl);
             ui.postDelayed(this::checkProgress, START_MS);
             screen.setOpaque(false);
             screen.setSurfaceTextureListener(this);
-            layer.addView(screen, new FrameLayout.LayoutParams(-1,-1));
-            DefaultHttpDataSource.Factory http = new DefaultHttpDataSource.Factory()
-                .setConnectTimeoutMs(2300).setReadTimeoutMs(3200);
+            picture.setBackgroundColor(android.graphics.Color.BLACK);
+            picture.addView(screen, new FrameLayout.LayoutParams(-1,-1));
+            layer.addView(picture, new FrameLayout.LayoutParams(-1,-1));
+            speed = new GuardedSpeed(station.no == 1);
+            if (restoring) speed.pauseCatchUp();
             player = new ExoPlayer.Builder(layer.getContext())
-                .setRenderersFactory(new DefaultRenderersFactory(layer.getContext())
+                .setLivePlaybackSpeedControl(speed)
+                .setRenderersFactory(new LiveRenderers(layer.getContext())
                     .setEnableDecoderFallback(true))
                 .setLoadControl(new DefaultLoadControl.Builder()
-                    .setBufferDurationsMs(3000,18000,350,1200)
+                    // Resume fetching earlier after a full buffer, without
+                    // increasing the startup threshold or the memory ceiling.
+                    .setBufferDurationsMs(8500,18000,350,1500)
                     .setPrioritizeTimeOverSizeThresholds(true).build())
                 .build();
             player.addListener(this);
@@ -88,17 +110,49 @@ final class DirectPlayer {
             MediaItem item = new MediaItem.Builder()
                 .setUri(station.directUrl).setMimeType(MimeTypes.APPLICATION_M3U8)
                 .setLiveConfiguration(new MediaItem.LiveConfiguration.Builder()
-                    .setTargetOffsetMs(16000).setMinPlaybackSpeed(1f)
+                    .setTargetOffsetMs(18100).setMinPlaybackSpeed(.985f)
                     .setMaxPlaybackSpeed(1.03f).build()).build();
-            MediaSource source = new HlsMediaSource.Factory(http).createMediaSource(item);
-            player.setMediaSource(station.no == 1 ? new LiveWindowSource(source) : source);
+            HlsMediaSource.Factory streams = new HlsMediaSource.Factory(playlist);
+            streams.setPlaylistParserFactory(new FirstRefresh(playlist,speed));
+            MediaSource source = streams.createMediaSource(item);
+            player.setMediaSource(new LiveWindowSource(source,speed));
             player.prepare();
             player.play();
         }
 
-        @Override public void onPlayerError(PlaybackException error) { fail(); }
+        @Override public void onPlayerError(PlaybackException error) {
+            int code = error.errorCode;
+            // Only established channels get a single native reconnect.
+            // A rejected URL or a rate limit should not be retried here.
+            for (Throwable cause=error.getCause();cause!=null;cause=cause.getCause()) {
+                if (cause instanceof HttpDataSource.InvalidResponseCodeException) {
+                    int status = ((HttpDataSource.InvalidResponseCodeException)cause).responseCode;
+                    fail(status==408 || status==500 || status==502 || status==503 || status==504);
+                    return;
+                }
+                if (cause instanceof HlsPlaylistTracker.PlaylistStuckException ||
+                        cause instanceof HlsPlaylistTracker.PlaylistResetException) {
+                    fail(true);
+                    return;
+                }
+            }
+            fail(code == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
+                code == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
+                code == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW);
+        }
         @Override public void onPlaybackStateChanged(int state) {
             if (state == Player.STATE_ENDED) fail();
+            if (current != this || !playing) return;
+            if (state == Player.STATE_BUFFERING && bufferingSince < 0) {
+                speed.pauseCatchUp();
+                bufferingSince = SystemClock.elapsedRealtime();
+                if (Log.isLoggable("OnlyTvTiming",Log.DEBUG))
+                    Log.d("OnlyTvTiming","rebuffer start");
+            } else if (bufferingSince >= 0 && state == Player.STATE_READY) {
+                if (Log.isLoggable("OnlyTvTiming",Log.DEBUG))
+                    Log.d("OnlyTvTiming","rebufferMs " + (SystemClock.elapsedRealtime()-bufferingSince));
+                bufferingSince = -1;
+            }
         }
 
         @Override public void onVideoSizeChanged(VideoSize size) {
@@ -145,8 +199,10 @@ final class DirectPlayer {
             previous = stamp;
             if (prior == Long.MIN_VALUE || stamp <= prior) return;
             long now = SystemClock.elapsedRealtime();
-            if (playing && now-motion >= 500 && Log.isLoggable("OnlyTvTiming",Log.DEBUG))
-                Log.d("OnlyTvTiming","gapMs " + (now-motion));
+            if (playing && now-motion >= 500) {
+                speed.pauseCatchUp();
+                if (Log.isLoggable("OnlyTvTiming",Log.DEBUG)) Log.d("OnlyTvTiming","gapMs " + (now-motion));
+            }
             motion = now;
             if (!playing) {
                 playing = true;
@@ -158,31 +214,64 @@ final class DirectPlayer {
 
         private void logProgress() {
             if (current != this || !Log.isLoggable("OnlyTvTiming",Log.DEBUG)) return;
+            if (NetworkState.injectFailure()) {
+                fail(true);
+                return;
+            }
             VideoSize v = player.getVideoSize();
             Log.d("OnlyTvTiming","video " + v.width + "x" + v.height
                 + " offsetMs " + player.getCurrentLiveOffset()
                 + " bufferMs " + player.getTotalBufferedDuration()
-                + " lastFrameMs " + (SystemClock.elapsedRealtime()-motion));
+                + " lastFrameMs " + (SystemClock.elapsedRealtime()-motion)
+                + " pace " + speed.rate());
             ui.postDelayed(this::logProgress,3000);
         }
 
         private void checkProgress() {
             if (current != this) return;
-            long remaining = (playing ? STALL_MS : START_MS) - (SystemClock.elapsedRealtime()-motion);
-            if (remaining <= 0) fail();
-            else ui.postDelayed(this::checkProgress,remaining);
-        }
-
-        private void fail() {
+            long elapsed = SystemClock.elapsedRealtime()-motion;
+            long remaining = (playing ? STALL_MS : START_MS) - elapsed;
+            // A busy decoder can be late even though the first chunk is
+            // buffered. Bound this grace by the original clock, never restart
+            // it on a repeated callback. Empty streams still fail at 4.4 s.
+            if (!playing && remaining <= 0 && elapsed < START_MS + DECODER_GRACE_MS &&
+                    (previous != Long.MIN_VALUE || player.getTotalBufferedDuration() >= 350 ||
+                        player.getPlaybackState() == Player.STATE_READY)) {
+                remaining += DECODER_GRACE_MS;
+                if (Log.isLoggable("OnlyTvTiming",Log.DEBUG))
+                    Log.d("OnlyTvTiming","native decoder grace");
+            }
+            if (remaining > 0) {
+                ui.postDelayed(this::checkProgress,remaining);
+                return;
+            }
+            // A queued texture callback can still deliver a fresh picture.
+            long last = motion;
             ui.post(() -> {
                 if (current != this) return;
-                stop();
-                listener.onFailed();
+                if (last != motion) { checkProgress(); return; }
+                if (Log.isLoggable("OnlyTvTiming",Log.DEBUG))
+                    Log.d("OnlyTvTiming",playing ? "native stalled" : "native startup timeout");
+                finishFailure(playing);
             });
+        }
+
+        private void fail() { fail(false); }
+
+        private void fail(boolean temporary) {
+            ui.post(() -> {
+                if (current == this) finishFailure(temporary);
+            });
+        }
+
+        private void finishFailure(boolean temporary) {
+            stop();
+            listener.onFailed(temporary && playing);
         }
 
         void close() {
             ui.removeCallbacksAndMessages(null);
+            if (playlist != null) playlist.cancel();
             screen.setSurfaceTextureListener(null);
             // Keep the output alive until the decoder stops writing to it.
             try {
@@ -192,7 +281,7 @@ final class DirectPlayer {
                 }
             } finally {
                 if (surface != null) surface.release();
-                if (screen.getParent() == layer) layer.removeView(screen);
+                if (picture.getParent() == layer) layer.removeView(picture);
             }
         }
     }

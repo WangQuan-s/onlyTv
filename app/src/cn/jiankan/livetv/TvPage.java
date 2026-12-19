@@ -7,6 +7,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import javax.net.ssl.HttpsURLConnection;
 
 /** Prepare the public TV shell while WebView starts. No media or API responses. */
@@ -38,8 +40,30 @@ final class TvPage {
         }
     }
     void cancel() { task.cancel(true); }
+
+    // The TV route uses chunk 1ea03fe6. Only promote the exact same-origin
+    // pair advertised by this document. Never reuse a previous build's hashes.
+    private static final Pattern TV_STYLE = Pattern.compile(
+        "<link href=/css/chunk-1ea03fe6\\.[0-9a-f]{8}\\.css rel=prefetch>");
+    private static final Pattern TV_SCRIPT = Pattern.compile(
+        "<link href=/js/chunk-1ea03fe6\\.[0-9a-f]{8}\\.js rel=prefetch>");
+
     static String trim(String html) {
-        return html.replaceAll("<link href=/(?:js|css)/chunk-[a-zA-Z0-9.-]+ rel=prefetch>", "");
+        String filtered = html.replaceAll("<link href=/(?:js|css)/chunk-[a-zA-Z0-9.-]+ rel=prefetch>", "");
+        int head = html.indexOf("<head>"), end = html.indexOf("</head>");
+        int last = html.lastIndexOf("</script>",end);
+        int first = filtered.indexOf("<script");
+        if (head < 0 || first < head || last < head || html.toLowerCase(Locale.ROOT).contains("<base"))
+            return filtered;
+        // This page ends its head with a link-only block after the scripts.
+        String links = html.substring(last + "</script>".length(),end);
+        if (!links.replaceAll("<link [^<>]+>", "").trim().isEmpty()) return filtered;
+        Matcher css = TV_STYLE.matcher(links), js = TV_SCRIPT.matcher(links);
+        if (!css.find() || !js.find()) return filtered;
+        String hints = css.group().replace("rel=prefetch","rel=preload as=style")
+                     + js.group().replace("rel=prefetch","rel=preload as=script");
+        if (css.find() || js.find()) return filtered;
+        return filtered.substring(0,first) + hints + filtered.substring(first);
     }
     private static WebResourceResponse fetch(String url,String agent) throws IOException {
         HttpsURLConnection http = (HttpsURLConnection)new URL(url).openConnection();

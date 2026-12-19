@@ -24,11 +24,9 @@
   }
   if (!document.body) return -1;
   var one = task.name === 'CCTV1' && (ysp || cctv);
-  var sixteen = task.name === 'CCTV16-HD' && (ysp || cctv);
-  if (sixteen && cctv && (location.pathname || '').indexOf('/live/cctv16/') !== 0) return -1;
   // The CCTV page may explicitly say this programme is unavailable instead
   // of creating a video element. No amount of buffering will resolve that.
-  if ((one || sixteen) && cctv && !task.playing &&
+  if (one && cctv && !task.playing &&
       (document.body.innerText || '').indexOf('暂不支持播放该时段内容') >= 0) return -8;
   var migu = location.hostname === 'www.miguvideo.com';
   if (location.hostname === 'www.gstv.com.cn') {
@@ -48,6 +46,10 @@
   // A channel click can update the title and URL while the old video still plays.
   // Accept it only after the player has replaced or reset the media as well.
   var state = window.__jkSwitch;
+  // Only consecutive checks of the same selection can confirm an ended
+  // programme. A site restarting its own player cancels a pending check.
+  var priorEnd = state && state.id === task.id ? state.pendingEnd : null;
+  if (state && state.pendingEnd) state.pendingEnd.clear();
   if (!state || state.id !== task.id) {
     if (state && state.release) state.release();
     if (state && state.detach) state.detach();
@@ -69,6 +71,7 @@
       if (state.release) state.release();
       s = state.live = {video:video, start:now, moves:0, stable:0, until:0, lastMove:-1};
       state.release = function () {
+        if (s.unwatch) s.unwatch();
         try {
           if (s.raised && video.playbackRate === s.raised) video.playbackRate = 1;
         } catch (unsupported) {}
@@ -76,6 +79,23 @@
         s.stable = 0;
         s.rebuilding = 0;
       };
+    }
+    // Android polls every 2.5 s. Return to normal speed immediately when
+    // the browser starts buffering, without restarting the page.
+    function raise(rate) {
+      video.playbackRate = rate;
+      s.raised = video.playbackRate;
+      var breaks = ['waiting','stalled','pause','seeking','emptied','loadstart','ended','error'];
+      function interrupted() {
+        if (state.live !== s || !s.raised) return;
+        s.until = Math.max(s.until,performance.now()+90000);
+        state.release();
+      }
+      s.unwatch = function () {
+        breaks.forEach(function (e) { video.removeEventListener(e,interrupted); });
+        s.unwatch = null;
+      };
+      breaks.forEach(function (e) { video.addEventListener(e,interrupted); });
     }
     var edge = containingEnd(video.seekable,t);
     var loaded = containingEnd(video.buffered,t);
@@ -155,14 +175,12 @@
       if (now >= s.seekAfter-20000) {
         if (s.raised) state.release();
       } else if (room >= 8 && !s.raised && video.playbackRate === 1) {
-        video.playbackRate = 1.04;
-        s.raised = video.playbackRate;
+        raise(1.04);
       }
     } else if (s.raised === 1.04) {
       state.release();
     } else if (room >= 10 && edge-t >= 12 && !s.raised && video.playbackRate === 1) {
-      video.playbackRate = 1.03;
-      s.raised = video.playbackRate;
+      raise(1.03);
     } else if (room < 7 || edge-t < 9) {
       state.release();
     }
@@ -242,8 +260,11 @@
      (cctv ? '#player' : '.xgplayer, .prism-player, .video-js, .dplayer, .ckplayer, .jwplayer, .vcp-player, .live-player'));
   // The matching title and pid above confirm a loaded Yangshipin HD page
   // even when the broadcaster is still building its video element.
-  var waiting = (one || sixteen) && ysp ? -7 : -1;
-  if ((ysp || mango || cctv || shanxi) && !holder) return waiting;
+  var waiting = one && ysp ? -7 : -1;
+  if ((ysp || mango || cctv || shanxi) && !holder) {
+    if (state.release) state.release();
+    return waiting;
+  }
   var videoRoot = holder ? (holder.shadowRoot || holder) : document;
   var videos = videoRoot.querySelectorAll('video');
   // Avoid forcing the TV browser to recalculate layout for a single player.
@@ -256,6 +277,26 @@
   if (!v) {
     if (state.release) state.release();
     return waiting;
+  }
+  if (state.live && state.live.video !== v && state.release) state.release();
+  // Reserve fast recovery for a previously playing element. A low readyState,
+  // waiting event or stale channel selection alone is never a terminal error.
+  if (task.playing && state.confirmedVideo === v && !v.seeking && (v.error || v.ended)) {
+    if (state.release) state.release();
+    if (state.live) state.live.until = performance.now()+90000;
+    var reason = v.error ? 'error-' + v.error.code : 'ended';
+    var media = v.currentSrc || v.src || '';
+    var stamp = isFinite(v.currentTime) ? Math.round(v.currentTime*1000) : -1;
+    if (priorEnd && priorEnd.video === v && priorEnd.media === media &&
+        priorEnd.reason === reason && priorEnd.stamp === stamp) return -12;
+    var check = state.pendingEnd = {video:v,media:media,reason:reason,stamp:stamp};
+    var resets = ['playing','emptied','loadstart','seeking'];
+    check.clear = function () {
+      resets.forEach(function (e) { v.removeEventListener(e,check.clear); });
+      if (state.pendingEnd === check) state.pendingEnd = null;
+    };
+    resets.forEach(function (e) { v.addEventListener(e,check.clear); });
+    return -11;
   }
   if (migu && !v.videoWidth) return -1;
   if (!holder) holder = v.parentElement === document.body ? v : v.parentElement;
@@ -335,9 +376,11 @@
     state.detach();
   }
   state.ready = true;
+  state.confirmedVideo = v;
   if ((ysp || mango || cctv) && state.activeVideo !== v) {
     state.activeVideo = v;
     state.suspend = function () {
+      if (state.pendingEnd) state.pendingEnd.clear();
       if (state.release) state.release();
       var left = performance.now(), pos = v.currentTime, live = state.live;
       function quiet() {
