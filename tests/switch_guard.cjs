@@ -24,7 +24,9 @@ function setup(mango,one=false) {
   const panel = {querySelector:()=>page.selected, querySelectorAll:()=>rows};
   const document = {body:{},getElementById:()=>true,
     querySelector:sel=>sel.includes('.channels')||sel==='.tv-main-con-r'?panel:holder};
-  const run = vm.runInNewContext(probe,{window:{},document,location,Date:{now:()=>page.ms},performance:{now:()=>page.ms}});
+  page.window={};
+  document.querySelectorAll=()=>[page.video];
+  const run = vm.runInNewContext(probe,{window:page.window,document,location,Date:{now:()=>page.ms},performance:{now:()=>page.ms}});
   page.task=task;
   page.read = ()=>run(task);
   page.ms=1;
@@ -42,6 +44,53 @@ assert.equal(c.read(),-5);
 c.video.readyState=4;
 assert.equal(c.read(),34000);
 assert.equal(c.video.muted,false);
+for (const event of ['normal','early','poll','seeking','waiting','pause','emptied','replace','repeat']) {
+  const p=setup(false,true);
+  p.task.confirm=true;
+  assert.equal(p.read(),-3);
+  p.video=makeVideo();
+  p.video.readyState=1;
+  assert.equal(p.read(),-5);
+  p.video.readyState=4;
+  if(event==='early'){
+    p.video.events.loadeddata();
+    p.video.currentTime+=.25;
+    p.video.events.canplay();
+    p.video.events.playing();
+    assert.equal(p.read(),34250,'retain earliest moving sample');
+    continue;
+  }
+  if(event==='poll') assert.equal(p.read(),-10);
+  else p.video.events.playing();
+  if(event==='replace') p.video=makeVideo();
+  else if(p.video.events[event]) p.video.events[event]();
+  if(event!=='repeat') p.video.currentTime+=.25;
+  if(event!=='normal' && event!=='poll'){
+    assert.equal(p.read(),-10,event);
+    p.video.currentTime+=.25;
+  }
+  assert.equal(p.read(),Math.round(p.video.currentTime*1000),event);
+  assert.equal(p.video.events.playing,undefined);
+  assert.equal(p.video.events.waiting,undefined);
+}
+// A poster frame or a clock jump during a seek isn't moving video.
+for (const pending of [{readyState:2},{seeking:true},{ended:true}]) {
+  const p=setup(false);
+  assert.equal(p.read(),-3);
+  p.video=Object.assign(makeVideo(),pending);
+  assert.equal(p.read(),-5);
+}
+{
+  const host='www.yangshipin.cn', hints=[];
+  const document={head:{appendChild:hint=>hints.push(hint)},createElement:()=>({})};
+  const read=vm.runInNewContext(probe,{window:{},document,location:{hostname:host,protocol:'https:'}});
+  assert.equal(read({host:'other.example'}),-1);
+  assert.equal(hints.length,0);
+  assert.equal(read({host}),-1);
+  assert.equal(read({host}),-1);
+  assert.equal(hints.length,4);
+  assert(hints.every(h=>h.rel==='preconnect' && /^https:\/\/[a-z0-9-]+\.yangshipin\.cn$/.test(h.href)));
+}
 {
   const hd=setup(false,true);
   assert.equal(hd.read(),-3);
@@ -61,6 +110,85 @@ assert.equal(c.video.muted,false);
   assert.equal(read({id:2,host,name:'CCTV2',playing:false}),-1);
   document.body.innerText='加载中';
   assert.equal(read({id:3,host,name:'CCTV1',playing:false}),-1);
+}
+// CCTV-16 must be the selected HD channel and match the requested Yangshipin PID.
+{
+  const host='www.yangshipin.cn', task={id:1,host,name:'CCTV16-HD',pid:'600098637',confirm:true};
+  const location={hostname:host,protocol:'https:',search:'?pid=600098637'};
+  let title='CCTV16-4K', video=null;
+  const row={querySelector:()=>({firstChild:{textContent:title}})};
+  const panel={querySelector:()=>row};
+  const holder={querySelector:()=>video,querySelectorAll:()=>video?[video]:[],hasAttribute:()=>true};
+  const document={body:{},getElementById:()=>true,
+    querySelector:sel=>sel==='.tv-main-con-r'?panel:holder};
+  const read=vm.runInNewContext(probe,{window:{},document,location});
+  assert.equal(read(task),-3,'wrong selected channel');
+  title=task.name;
+  location.search='?pid=6000986370';
+  assert.equal(read(task),-3,'partial PID match');
+  location.search='?from=guide&pid=600098637';
+  assert.equal(read(task),-7,'CCTV-16 HD page ready, no video yet');
+  video=Object.assign(makeVideo(),{readyState:0,videoWidth:0});
+  assert.equal(read(task),-5,'bound player may still be buffering');
+  Object.assign(video,{readyState:4,videoWidth:1280});
+  assert.equal(read(task),-10);
+  video.currentTime+=.25;
+  assert.equal(read(task),34250);
+}
+{
+  const host='tv.cctv.com', task={id:1,host,name:'CCTV16-HD'};
+  const location={hostname:host,protocol:'https:',pathname:'/live/cctv1/m/index.shtml'};
+  const document={body:{innerText:'暂不支持播放该时段内容'},querySelector:()=>null};
+  const read=vm.runInNewContext(probe,{window:{},document,location});
+  assert.equal(read(task),-1,'ignore the previous CCTV channel');
+  location.pathname='/live/cctv160/m/index.shtml';
+  assert.equal(read(task),-1,'partial channel path');
+  location.pathname='/live/cctv16/m/index.shtml';
+  assert.equal(read(task),-8,'CCTV-16 explicitly unavailable');
+  assert.equal(read({...task,playing:true}),-1,'do not interrupt playback');
+  document.body.innerText='加载中';
+  assert.equal(read(task),-1,'ordinary loading is not an error');
+}
+// Only the designated Shanxi programme container can confirm video progress.
+{
+  const host='www.sxrtv.com', hints=[], task={id:1,host,name:'山西卫视',confirm:true};
+  const location={hostname:host,protocol:'https:',pathname:'/tv/'};
+  const unrelated=makeVideo(), programme=makeVideo();
+  unrelated.muted=true;
+  let holder=null;
+  const document={head:{appendChild:hint=>hints.push(hint)},createElement:()=>({}),body:{},
+    getElementById:id=>id==='showplayerbox'?holder:true,
+    querySelector:()=>null,querySelectorAll:()=>[unrelated]};
+  const read=vm.runInNewContext(probe,{window:{},document,location});
+  assert.equal(read({...task,host:'other.example'}),-1);
+  assert.equal(hints.length,0);
+  assert.equal(read(task),-1,'wait for the intended player');
+  unrelated.currentTime+=.5;
+  assert.equal(read(task),-1);
+  assert.equal(unrelated.muted,true);
+  assert.deepEqual(hints.map(h=>h.href).sort(),
+    ['https://apphhplushttps.sxrtv.com','https://livehhhttps.sxrtv.com']);
+  assert(hints.every(h=>h.rel==='preconnect'));
+  holder={querySelectorAll:()=>[programme],hasAttribute:()=>true};
+  assert.equal(read(task),-10);
+  programme.currentTime+=.25;
+  assert.equal(read(task),34250);
+  assert.equal(hints.length,2,'preconnect only once per document');
+}
+console.log('Passed CCTV-16 identity, fallback and Shanxi player checks.');
+// A late refresh may reselect the default row while the target is starting.
+{
+  const h = setup(true);
+  const original = h.selected;
+  assert.equal(h.read(),-3);
+  assert.equal(h.read(),-3);
+  h.selected = original;
+  assert.equal(h.read(),-3);
+  assert.equal(h.clicks,2);
+  assert.equal(h.read(),-3,'do not reveal a stale frame');
+  h.selected = original;
+  assert.equal(h.read(),-3);
+  assert.equal(h.clicks,2,'limit retries');
 }
 // Mango may replace the video node or fail to create its default channel.
 for (let withVideo of [true,false]) {
@@ -100,6 +228,31 @@ function live(mango=true,one=false) {
   return p;
 }
 let h=live();
+for(const mode of ['resume','buffer','gap','stale','replay','site']) {
+  const p=live(false,true), v=p.video;
+  v.pause=()=>{v.paused=true;};
+  for(const edge of [18,23,23,28]) {
+    v.duration=mode==='replay'?500:edge;
+    p.step(edge,edge);
+  }
+  const before=v.currentTime, state=p.window.__jkSwitch;
+  assert.equal(state.suspend(),true);
+  assert(v.muted && v.paused);
+  v.muted=false;
+  v.paused=false;
+  v.events.play();
+  assert(v.muted && v.paused);
+  p.ms+=mode==='stale'?14000:3000;
+  v.duration=mode==='replay'?500:before+16;
+  v.seekable=ranges([0,before+16]);
+  v.buffered=mode==='gap'?ranges([0,before+2],[before+4,before+16]):
+    ranges([0,before+(mode==='buffer'?9:16)]);
+  if(mode==='site') v.currentTime+=5;
+  state.resume();
+  assert.equal(v.events.play,undefined);
+  const skip=mode==='site'?5:mode==='resume'?3:mode==='buffer'?1:0;
+  assert.equal(v.currentTime,before+skip,mode);
+}
 assert.equal(h.step(18,18),0);
 assert.equal(h.step(20,20),0);
 assert.equal(h.step(25,23),6.5);

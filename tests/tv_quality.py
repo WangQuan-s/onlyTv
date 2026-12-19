@@ -2,6 +2,7 @@
 from pathlib import Path
 import io, subprocess, time, sys
 from PIL import Image
+from tv_badge import channel, is_gold
 root=Path(__file__).resolve().parents[1]
 out=root/'build'/'quality'/sys.argv[1]
 out.mkdir(exist_ok=True,parents=True)
@@ -18,16 +19,15 @@ def shot(name):
     (out/(name+'.png')).write_bytes(raw)
     pic=Image.open(io.BytesIO(raw))
     assert pic.size==(1280,720)
-    def gold(x,y):
-        r,g,b=pic.getpixel((x,y))[:3]
-        return r>247 and 202<g<217 and 88<b<111
-    if name in ('left','right','hunan'):
-        assert gold(60,215), 'Expected channel menu on '+name
-    return sum(gold(x,y) for x in (66,128) for y in (608,631,644))>=5
+    if name=='left':
+        assert is_gold(pic,60,215) or is_gold(pic,60,289), 'Expected recent stations'
+    if name in ('right','hunan'):
+        assert is_gold(pic,60,215), 'Expected channel menu on '+name
+    return channel(pic)
 def wait(name):
     begin=time.perf_counter()
     while True:
-        if shot(name):
+        if shot(name) == ('02' if name=='two' else '01'):
             print(name,'badge',round(time.perf_counter()-begin,1),flush=True)
             return
         if time.perf_counter()-begin>88:raise RuntimeError('Inspect '+name)
@@ -40,7 +40,7 @@ if '--upgrade' in sys.argv:
     install(root/sys.argv[sys.argv.index('--upgrade')+1])
     start()
     wait('before')
-install(root/'onlyTv-1.5.1.apk')
+install(root/'onlyTv-1.9.apk')
 start()
 time.sleep(1)
 shot('loading')
@@ -52,7 +52,7 @@ shot('right')
 press('BACK')
 press('DPAD_LEFT')
 shot('left')
-press('DPAD_RIGHT','DPAD_RIGHT')
+press('DPAD_RIGHT','DPAD_RIGHT','DPAD_RIGHT')
 shot('hunan')
 press('BACK')
 press('DPAD_DOWN')

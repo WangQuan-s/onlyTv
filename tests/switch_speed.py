@@ -5,6 +5,7 @@ The first screenshot with the station badge is an upper bound, including capture
 import io, subprocess, sys, time
 from pathlib import Path
 from PIL import Image
+from tv_badge import channel
 root = Path(__file__).resolve().parents[1]
 dest = root/'build'/'v11'/sys.argv[1]
 dest.mkdir(exist_ok=True,parents=True)
@@ -19,16 +20,13 @@ def shot(name):
     return img
 def keys(sequence):
     adb('shell','input','keyevent',*['KEYCODE_DPAD_'+{'c':'CENTER','d':'DOWN','u':'UP','r':'RIGHT','l':'LEFT'}[k] for k in sequence])
-def badge(img):
-    def yellow(x,y):
-        r,g,b=img.getpixel((x,y))[:3]
-        return r>247 and 202<g<217 and 88<b<111
-    return sum(yellow(x,y) for x in (66,128) for y in (608,631,644))>=5
 def wait_picture(name, start, limit):
+    target = name[-2:]
+    expected = target if target in ('01','02') else 'other'
     while True:
         img=shot(name)
         elapsed=time.perf_counter()-start
-        if badge(img):break
+        if channel(img)==expected:break
         if elapsed>limit:
             print('Check',name,elapsed,flush=True)
             return False

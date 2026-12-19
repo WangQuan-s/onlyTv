@@ -4,6 +4,7 @@ Only the dedicated disposable emulator is permitted. Run while outside Hunan.
 import subprocess as sp, time, io, datetime as dt, sys
 from pathlib import Path
 from PIL import Image
+from tv_badge import badge
 root=Path(__file__).resolve().parents[1]
 out=root/'build'/'delay'/sys.argv[1]
 out.mkdir(exist_ok=True,parents=True)
@@ -23,11 +24,6 @@ def screen(name):
     record=f'{name}\t{before}\t{after}'
     with (out/'clock.tsv').open('a',encoding='utf8') as f:f.write(record+'\n')
     return img,record
-def badge(img):
-    def gold(x,y):
-        r,g,b=img.getpixel((x,y))[:3]
-        return r>247 and 202<g<217 and 88<b<111
-    return sum(gold(x,y) for x in (66,128) for y in (608,631,644))>=5
 adb('shell','am','start','-S','-W','-n','cn.jiankan.livetv/.TvActivity')
 time.sleep(1.4)
 if '--resume' not in sys.argv:

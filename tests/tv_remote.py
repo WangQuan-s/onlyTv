@@ -5,6 +5,7 @@ The captured labels should be checked visually after the test.
 from pathlib import Path
 import subprocess, time, io
 from PIL import Image
+from tv_badge import channel, is_gold
 root=Path(__file__).resolve().parents[1]
 out=root/'build/remote'
 out.mkdir(exist_ok=True,parents=True)
@@ -22,9 +23,6 @@ def grab(name):
     assert img.size==(1280,720)
     (out/(name+'.png')).write_bytes(buf)
     return img
-def is_gold(image,x,y):
-    r,g,b=image.getpixel((x,y))[:3]
-    return r>249 and 202<=g<=218 and 90<=b<=110
 assert onscreen()
 remote('DPAD_CENTER')
 assert is_gold(grab('central'),60,215)
@@ -37,11 +35,13 @@ assert is_gold(grab('remembered-cursor'),60,362)
 remote('DPAD_LEFT')
 assert is_gold(grab('left'),60,215)
 remote('DPAD_RIGHT','DPAD_CENTER')
-for i in range(18):
-    time.sleep(1.75)
+deadline = time.monotonic()+45
+while True:
     f=grab('selected')
-    if is_gold(f,65,630):break
-assert is_gold(f,65,630),'No video progress confirmed for the chosen satellite station'
+    if channel(f)=='other':break
+    if time.monotonic()>=deadline:
+        raise AssertionError('No video progress confirmed for the chosen satellite station')
+    time.sleep(.35)
 print('Menu, both categories, focus, back, playback OK',flush=True)
 remote('DPAD_DOWN')
 grab('next')

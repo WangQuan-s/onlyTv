@@ -3,6 +3,7 @@ package cn.jiankan.livetv;
 import java.io.ByteArrayInputStream;
 import java.io.FileInputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.Set;
 
@@ -12,6 +13,52 @@ public class ChannelTest {
     }
     private static Channels open(int position) throws Exception {
         return new Channels(new FileInputStream("app/assets/channels.tsv"),position);
+    }
+    private static String stream(String id) {
+        return "https://shangyan-livod-cdn.cmsrict.com/gitv_live/"+id+"/"+id+".m3u8";
+    }
+    private static void reject(String... fields) {
+        try {
+            new Channels.Station(1,fields);
+            throw new AssertionError("Unexpected stream accepted");
+        } catch (IllegalArgumentException expected) {}
+    }
+    private static void testStreams(Channels c) {
+        String[] satellite = {
+            "BEIJING-HQ","DONGFANG-HQ","HUNAN-HQ","ZHEJIANG-HQ","JIANGSU-HQ","SHANDONG-HQ",
+            "ANHUI-HQ","GUANGDONG-HQ","SHENZHEN-HQ","HENAN-HQ","HEBEI-HQ","HUBEI-HQ",
+            "TIANJIN-HQ","LIAONING-HQ","HEILONGJIANG-HQ","JILIN-HQ","DONGNAN-HQ","JIANGXI-HQ",
+            "SICHUAN-HQ","CHONGQING-HQ","GUANGXI-HQ","YUNNAN-HQ","GUIZHOU-HQ","HAINAN-HQ",
+            null,"GANSU-HQ","XINJIANG","NEIMENGGU","QINGHAI","SHANXI-HQ"
+        };
+        int count=0;
+        for (int no=1; no<=c.count(); no++) {
+            Channels.Station s=c.at(no-1);
+            String id=null;
+            if (no<=17 && no!=16) id="G_CCTV-"+no+"-HQ";
+            if (no==18) id="G_CCTV-5PLUS";
+            if (no>=19 && no<=48 && satellite[no-19]!=null) id="G_"+satellite[no-19];
+            if (id==null) check(s.directUrl==null,"Web-only channel "+no);
+            else {
+                check(stream(id).equals(s.directUrl),"Native route for channel "+no);
+                count++;
+            }
+            boolean two=no<=18 || Arrays.asList(19,20,22,23,24,27,28,29,30,33,36,39,40,41).contains(no);
+            check(s.pages.length==(two?2:1),"Web fallback count for channel "+no);
+            for (String url:s.pages) check(!url.contains(".m3u8"),"HLS mixed with web players");
+        }
+        check(count==46,"Native stream count");
+        check(c.at(42).name.equals("山西卫视") && c.at(47).name.equals("陕西卫视"),"Shanxi/Shaanxi mapping");
+        String web="https://example.com/tv", alt="https://example.com/backup", hls=stream("G_CCTV-1-HQ");
+        Channels.Station with=new Channels.Station(1,new String[]{"test","",web,alt,hls});
+        check(Arrays.equals(with.pages,new String[]{web,alt}),"Web fallback order");
+        reject("test","",hls);
+        reject("test","",web,hls,alt);
+        reject("test","",web,hls.replace("https:","http:"));
+        reject("test","",web,hls.replace("cmsrict.com","cmsrict.com.example.org"));
+        reject("test","",web,hls.replace("1-HQ.m3u8","2-HQ.m3u8"));
+        reject("test","",web,hls+"?invalid");
+        reject("test","",web,hls.replace(".m3u8",".html"));
     }
     private static void testLocalGroup(int size) throws Exception {
         StringBuilder input=new StringBuilder("中央台\t\thttps://example.com/1\n[satellite]\n卫视\t\thttps://example.com/2\n");
@@ -37,11 +84,62 @@ public class ChannelTest {
         c.select(c.count()-1);
         check(c.stepped(1)==0,"Last local station wraps to first central station");
     }
+    private static void recentChannels() throws Exception {
+        Channels lineup = open(0);
+        ChannelMenu menu = new ChannelMenu(lineup,"",-1);
+        menu.open(true);
+        check(!menu.hasRecent() && menu.tab()==0 && menu.focus()==0,"No empty tab at first launch");
+        check(menu.remember(0).equals("0"),"First successful playback");
+        lineup.select(15);
+        check(menu.returnTo()==0,"Cancel a slow station");
+        menu.open(false);
+        menu.show(1);
+        menu.move(2);
+        check(menu.focus()==20 && menu.last()==0,"Browsing alone never changes history");
+        lineup.select(20);
+        String saved = menu.remember(20);
+        check(saved.equals("20,0") && menu.returnTo()==-1,"Success changes return station");
+        check(menu.slowReturn()==-1,"A good native station has no extra Back action");
+        lineup.select(15);
+        ChannelMenu restored = new ChannelMenu(lineup,"15,48,42,20,0",15);
+        check(restored.returnTo()==-1 && restored.slowReturn()==20,"Offer the most recent native channel");
+        check(restored.last()==15,"Offering a station must not change the saved station");
+        check(new ChannelMenu(lineup,"15,48",15).slowReturn()==0,"Default to CCTV-1 when only web stations were watched");
+        lineup.select(20);
+        check(restored.slowReturn()==15,"A normal channel change still returns to its origin");
+        menu = new ChannelMenu(lineup,saved+",no,99,-1,20",20);
+        menu.open(true);
+        check(menu.tab()==-1 && menu.focus()==0 && menu.size()==2,"Prefer the previous station");
+        menu.move(1);
+        check(menu.focus()==20 && menu.item(1)==0 && menu.item(2)==-1,"Wrap short list");
+        menu.show(0);
+        menu.show(1);
+        menu.show(2);
+        check(menu.focus()==48,"Hunan tab remains accessible");
+        for (int n=1;n<=8;n++) menu.remember(n);
+        check(menu.remember(7).equals("7,8,6,5,4,3"),"Recents deduplicate and stay bounded");
+        menu.open(true);
+        int focus=menu.focus();
+        menu.remember(20);
+        check(menu.focus()==focus && menu.item(0)==7,"Recovery cannot move focus under OK");
+        menu.open(true);
+        check(menu.item(0)==20 && menu.focus()==7,"Refresh on next open");
+        menu.show(0);
+        for (int n=0;n<54;n++) {
+            lineup.select(n);
+            menu.open(false);
+            check(menu.item(n-lineup.top(6))==n,"Row mapping for "+n);
+            menu.show(20);
+            check(menu.tab()==2,"Clamp at Hunan");
+        }
+    }
     public static void main(String[] args) throws Exception {
+        recentChannels();
         for (int size=-1;size<=6;size++) testLocalGroup(size);
         Channels c=open(-1);
         check(c.current==0 && open(500).current==0,"Invalid saved position");
         check(c.limit()==18 && c.count()==54,"Incomplete lineup");
+        testStreams(c);
         String[] local={"湖南电影","湖南电视剧","湖南经视","湖南都市","湖南娱乐","金鹰卡通"};
         for (int i=0; i<local.length; i++)
             check(c.at(i+48).name.equals(local[i]),"Unexpected Hunan channel "+(i+49));
@@ -88,6 +186,7 @@ public class ChannelTest {
                 check(c.cursor==i,"Undo browse");
             }
         }
-        System.out.println("Passed navigation tests for "+c.count()+" channels with "+pages.size()+" pages.");
+        check(pages.size()==86,"Preserve all web fallback pages");
+        System.out.println("Passed navigation and route tests for "+c.count()+" channels, 46 streams and "+pages.size()+" pages.");
     }
 }

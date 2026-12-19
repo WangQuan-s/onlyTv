@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 
 from PIL import Image, ImageChops
+from tv_badge import channel
 
 ROOT = Path(__file__).resolve().parents[1]
 ADB = [str(ROOT / '.tools/platform-tools/adb.exe'), '-P', '5049', '-s', 'emulator-5578']
@@ -20,28 +21,6 @@ PACKAGE = 'cn.jiankan.livetv'
 
 def adb(*args):
     return subprocess.check_output([*ADB, *args], timeout=45)
-
-
-def channel(pic):
-    """Recognize both digits on the app's stationary gold badge, even over video."""
-    if pic.size != (1280, 720):
-        raise ValueError(f'Expected 1280x720, got {pic.size}')
-    for x in (66, 128):
-        for y in (608, 631, 644):
-            r, g, b = pic.getpixel((x, y))[:3]
-            if not (r > 247 and 202 < g < 217 and 88 < b < 111):
-                return None
-    def ink(x, y):
-        return pic.getpixel((x, y))[0] < 120
-    if not (ink(81, 625) and ink(93, 625) and ink(87, 614)
-            and ink(87, 637) and not ink(87, 625)):
-        return 'other'
-    # The narrow stem of 1 and the wide base and upper curve of 2.
-    if ink(109, 621) and ink(109, 632) and not ink(102, 636) and not ink(115, 636):
-        return '01'
-    if ink(114, 619) and ink(104, 632) and ink(102, 636) and ink(115, 636):
-        return '02'
-    return 'other'
 
 
 def capture():
@@ -76,7 +55,26 @@ def measure(dest, label, expected, command):
     return stamp
 
 
-def run(label):
+def verify_motion(dest, label, start):
+    frames = []
+    for after in (2, 5):
+        time.sleep(max(0, start + after - time.perf_counter()))
+        stamp, raw, pic = capture()
+        (dest / f'{label}-plus{after}.png').write_bytes(raw)
+        frames.append(pic.crop((160, 140, 1120, 500)).convert('L'))
+    delta = ImageChops.difference(*frames)
+    changed = sum(delta.histogram()[12:]) / (delta.width * delta.height)
+    result = f'{label} picture change by +{stamp-start:.1f}s: {changed:.2%}'
+    if any(frame.getextrema()[1] < 12 for frame in frames):
+        result += ' (black frame, check playback manually)'
+    elif changed < .01:
+        result += ' (inspect for a static scene or stalled player)'
+    print(result, flush=True)
+    with (dest / 'timings.tsv').open('a', encoding='utf-8') as log:
+        log.write('# ' + result + '\n')
+
+
+def run(label, resume=False):
     if adb('shell', 'getprop', 'ro.kernel.qemu').strip() != b'1':
         raise RuntimeError('Expected the isolated TV emulator')
     dest = ROOT / 'build' / 'quality' / label
@@ -89,10 +87,21 @@ def run(label):
     (dest / 'timings.tsv').write_text(
         f'# version {version[1]}\nstep\tcommand\tbadge\telapsed_s\n', encoding='utf-8')
     adb('shell', 'am', 'force-stop', PACKAGE)
-    measure(dest, 'cold01', '01', ('shell', 'am', 'start', '-W', '-n', PACKAGE + '/.TvActivity'))
+    launch = ('shell', 'am', 'start', '-W', '-n', PACKAGE + '/.TvActivity')
+    cold = measure(dest, 'cold01', '01', launch)
+    if resume:
+        verify_motion(dest, 'cold01', cold)
+        adb('shell', 'input', 'keyevent', 'KEYCODE_HOME')
+        time.sleep(3)
+        _, raw, pic = capture()
+        if channel(pic):
+            raise RuntimeError('Home did not dismiss the app')
+        (dest / 'home.png').write_bytes(raw)
+        returned = measure(dest, 'resume01', '01', launch)
+        verify_motion(dest, 'resume01', returned)
     measure(dest, 'to02', '02', ('shell', 'input', 'keyevent', 'KEYCODE_DPAD_DOWN'))
     back = measure(dest, 'back01', '01', ('shell', 'input', 'keyevent', 'KEYCODE_DPAD_UP'))
-    # Compare two frames after the 4.9s badge timeout. Avoid the overlay and logo.
+    # Compare two frames after the badge timeout. Avoid the overlay and logo.
     frames = []
     for after in (7, 10):
         time.sleep(max(0, back + after - time.perf_counter()))
@@ -112,7 +121,8 @@ def run(label):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('label', help='new folder under build/quality')
+    parser.add_argument('--resume', action='store_true', help='also time a brief trip to Home and check motion')
     args = parser.parse_args()
     if not re.fullmatch(r'[a-zA-Z0-9_-]+', args.label):
         parser.error('use letters, digits, hyphens and underscores only')
-    run(args.label)
+    run(args.label, args.resume)
