@@ -18,6 +18,7 @@ output/*
 !output/pdf/
 output/pdf/*
 !output/pdf/onlyTv-大字频道表.pdf
+!output/pdf/onlyTv-遥控器指南.pdf
 *.pyc
 __pycache__/
 official/
