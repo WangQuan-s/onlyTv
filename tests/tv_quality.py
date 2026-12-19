@@ -40,7 +40,7 @@ if '--upgrade' in sys.argv:
     install(root/sys.argv[sys.argv.index('--upgrade')+1])
     start()
     wait('before')
-install(root/'onlyTv-1.9.apk')
+install(root/'onlyTv-1.15.apk')
 start()
 time.sleep(1)
 shot('loading')

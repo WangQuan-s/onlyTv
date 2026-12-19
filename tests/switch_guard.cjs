@@ -111,11 +111,11 @@ for (const pending of [{readyState:2},{seeking:true},{ended:true}]) {
   document.body.innerText='加载中';
   assert.equal(read({id:3,host,name:'CCTV1',playing:false}),-1);
 }
-// CCTV-16 must be the selected HD channel and match the requested Yangshipin PID.
+// CCTV-1's fallback must match the requested title and the entire PID.
 {
-  const host='www.yangshipin.cn', task={id:1,host,name:'CCTV16-HD',pid:'600098637',confirm:true};
-  const location={hostname:host,protocol:'https:',search:'?pid=600098637'};
-  let title='CCTV16-4K', video=null;
+  const host='www.yangshipin.cn', task={id:1,host,name:'CCTV1',pid:'600001859',confirm:true};
+  const location={hostname:host,protocol:'https:',search:'?pid=600001859'};
+  let title='CCTV17', video=null;
   const row={querySelector:()=>({firstChild:{textContent:title}})};
   const panel={querySelector:()=>row};
   const holder={querySelector:()=>video,querySelectorAll:()=>video?[video]:[],hasAttribute:()=>true};
@@ -124,30 +124,16 @@ for (const pending of [{readyState:2},{seeking:true},{ended:true}]) {
   const read=vm.runInNewContext(probe,{window:{},document,location});
   assert.equal(read(task),-3,'wrong selected channel');
   title=task.name;
-  location.search='?pid=6000986370';
+  location.search='?pid=6000018590';
   assert.equal(read(task),-3,'partial PID match');
-  location.search='?from=guide&pid=600098637';
-  assert.equal(read(task),-7,'CCTV-16 HD page ready, no video yet');
+  location.search='?from=guide&pid=600001859';
+  assert.equal(read(task),-7,'CCTV-1 HD page ready, no video yet');
   video=Object.assign(makeVideo(),{readyState:0,videoWidth:0});
   assert.equal(read(task),-5,'bound player may still be buffering');
   Object.assign(video,{readyState:4,videoWidth:1280});
   assert.equal(read(task),-10);
   video.currentTime+=.25;
   assert.equal(read(task),34250);
-}
-{
-  const host='tv.cctv.com', task={id:1,host,name:'CCTV16-HD'};
-  const location={hostname:host,protocol:'https:',pathname:'/live/cctv1/m/index.shtml'};
-  const document={body:{innerText:'暂不支持播放该时段内容'},querySelector:()=>null};
-  const read=vm.runInNewContext(probe,{window:{},document,location});
-  assert.equal(read(task),-1,'ignore the previous CCTV channel');
-  location.pathname='/live/cctv160/m/index.shtml';
-  assert.equal(read(task),-1,'partial channel path');
-  location.pathname='/live/cctv16/m/index.shtml';
-  assert.equal(read(task),-8,'CCTV-16 explicitly unavailable');
-  assert.equal(read({...task,playing:true}),-1,'do not interrupt playback');
-  document.body.innerText='加载中';
-  assert.equal(read(task),-1,'ordinary loading is not an error');
 }
 // Only the designated Shanxi programme container can confirm video progress.
 {
@@ -175,7 +161,7 @@ for (const pending of [{readyState:2},{seeking:true},{ended:true}]) {
   assert.equal(read(task),34250);
   assert.equal(hints.length,2,'preconnect only once per document');
 }
-console.log('Passed CCTV-16 identity, fallback and Shanxi player checks.');
+console.log('Passed CCTV-1 identity, fallback and Shanxi player checks.');
 // A late refresh may reselect the default row while the target is starting.
 {
   const h = setup(true);
@@ -228,6 +214,58 @@ function live(mango=true,one=false) {
   return p;
 }
 let h=live();
+// A web player that is still preparing or temporarily buffering keeps its
+// usual grace period. Two checks must concern the same stopped programme.
+for (const mango of [true,false]) {
+  for (const failure of [{ended:true,paused:true},{error:{code:2},readyState:0}]) {
+    const p=live(mango),v=p.video;
+    p.step(15,15);
+    Object.assign(v,failure);
+    assert.equal(p.read(),-11);
+    p.ms+=1000;
+    assert.equal(p.read(),-12);
+    assert.equal(p.window.__jkSwitch.pendingEnd,null);
+    for (const e of ['playing','emptied','loadstart','seeking']) assert.equal(v.events[e],undefined);
+  }
+}
+for (const mode of ['playing','emptied','loadstart','seeking','changed','advance','source',
+                     'replace','mismatch','missing','recovered','switch','suspend']) {
+  const p=live(),v=p.video;
+  p.step(15,15);
+  v.ended=true;
+  assert.equal(p.read(),-11);
+  p.ms+=1000;
+  let expected=-11;
+  if (v.events[mode]) v.events[mode]();
+  if (mode==='changed') v.error={code:3};
+  if (mode==='advance') v.currentTime+=.25;
+  if (mode==='source') v.currentSrc='new-source';
+  if (mode==='replace') { p.video=Object.assign(makeVideo(),{ended:true}); expected=-5; }
+  if (mode==='mismatch') { p.selected=null; expected=-2; }
+  if (mode==='missing') { p.video=null; expected=-3; }
+  if (mode==='recovered') { v.ended=false; expected=Math.round(v.currentTime*1000); }
+  if (mode==='switch') { p.task.id++; expected=-5; }
+  if (mode==='suspend') {
+    v.pause=()=>{v.paused=true;};
+    assert.equal(p.window.__jkSwitch.suspend(),true);
+    assert.equal(p.window.__jkSwitch.pendingEnd,null);
+    p.window.__jkSwitch.resume();
+  }
+  assert.equal(p.read(),expected,mode);
+  if (expected!==-11) assert.equal(v.events.playing,undefined,mode);
+}
+{
+  const p=live(),v=p.video;
+  p.step(15,15);
+  v.readyState=1;
+  for(let i=0;i<5;i++) assert.equal(p.read(),-5,'do not reconnect while buffering');
+  v.readyState=4;
+  assert.equal(p.step(18,18),0);
+  p.task.playing=false;
+  v.error={code:2};
+  assert.equal(p.read(),-2,'unchanged startup error handling');
+}
+console.log('Passed web error, end, buffer and self-recovery checks.');
 for(const mode of ['resume','buffer','gap','stale','replay','site']) {
   const p=live(false,true), v=p.video;
   v.pause=()=>{v.paused=true;};
@@ -346,6 +384,29 @@ for(const event of ['buffer','switch','pause','site']) {
   if(event==='site'){p.video.playbackRate=1.1;p.read();}
   assert.equal(p.video.playbackRate,event==='site'?1.1:1,event);
 }
+// Events can interrupt catch-up between Android polls. Return only our
+// own rate, and leave no watchers on a replaced or released player.
+const interruptions=['waiting','stalled','pause','seeking','emptied','loadstart','ended','error'];
+for(const event of [...interruptions,'site','replace','switch']) {
+  const p=live(),v=p.video;
+  for (const n of [15,17,21]) p.step(n,v.currentTime+13);
+  assert.equal(v.playbackRate,1.03);
+  if (event==='site') v.playbackRate=1.1;
+  if (event==='replace') {
+    p.video=Object.assign(makeVideo(),{readyState:1});
+    assert.equal(p.read(),-5);
+  } else if (event==='switch') {
+    p.task.id++;
+    p.read();
+  } else v.events[event==='site'?'waiting':event]();
+  assert.equal(v.playbackRate,event==='site'?1.1:1,event);
+  for (const name of interruptions) assert.equal(v.events[name],undefined,name);
+  if (interruptions.includes(event)) {
+    for (const edge of [24,27,30]) assert.equal(p.step(edge,v.currentTime+13),0);
+    assert.equal(v.playbackRate,1,'let the buffer recover');
+  }
+}
+console.log('Passed immediate speed reset and event cleanup checks.');
 let slow=live();
 slow.step(15,10);
 slow.step(20,6.2);
@@ -367,3 +428,39 @@ for(const mode of ['normal','brief','persistent','other','fixed']) {
   }
 }
 console.log('Passed automatic HD fallback, playback, cooldown, replay and gap checks.');
+
+// Exercise the exact web-page preparation script embedded in GuidePage.
+{
+  const java = fs.readFileSync(__dirname + '/../app/src/cn/jiankan/livetv/GuidePage.java','utf8');
+  const source = java.split('String probe = ')[1].split('view.evaluateJavascript(probe')[0];
+  const script = source.match(/"[^"]*"/g).map(s=>JSON.parse(s)).join('');
+  class HTMLMediaElement { constructor() { this.muted = false; } }
+  const listeners = new Map(), window = {}, audio = new HTMLMediaElement();
+  let video;
+  const document = {
+    querySelectorAll(){return video ? [audio,video] : [audio];},
+    querySelector(){return video;},
+    addEventListener(key,fn,capture){assert(capture && !listeners.has(key));listeners.set(key,fn);},
+    removeEventListener(key,fn){assert.equal(fn,listeners.get(key));listeners.delete(key);}
+  };
+  const env = vm.createContext({document,window,HTMLMediaElement});
+  const check = () => vm.runInContext(script,env);
+  assert.equal(check(),false);
+  assert.equal(audio.muted,true);
+  video = new HTMLMediaElement();
+  listeners.get('play')({target:video});
+  assert.equal(video.muted,true);
+  assert.equal(check(),true,'A prepared Hunan video can take over from the previous channel');
+  audio.muted=false;
+  listeners.get('volumechange')({target:audio});
+  assert.equal(audio.muted,true);
+  assert.equal(listeners.size,3);
+  window.__onlyTvQuiet();
+  assert.equal(listeners.size,0);
+  assert.equal(window.__onlyTvQuiet,undefined);
+  assert(video.muted && audio.muted,'Only the selected programme can be unmuted by the playback probe');
+  assert.equal(check(),true);
+  window.__onlyTvQuiet();
+  assert.equal(listeners.size,0);
+  console.log('Passed Hunan readiness, audio and video muting and release checks.');
+}

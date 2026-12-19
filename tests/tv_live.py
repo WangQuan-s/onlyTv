@@ -20,11 +20,17 @@ from tv_startup import ADB, PACKAGE, ROOT, adb, capture, channel
 from tv_timing import EVENT, PROP, TAG, timed_shell, wait_shown
 
 VIDEO = re.compile(rb'\bvideo (\d+x\d+) offsetMs (-?\d+) bufferMs (\d+) lastFrameMs (\d+)')
+PACE = re.compile(rb'\bpace ([\d.]+)')
 GAP = re.compile(rb'\bgapMs (\d+)\b')
+BUFFERING = re.compile(rb'\brebuffer start\b')
+RESUMED = re.compile(rb'\brebufferMs (\d+)\b')
+REPEAT = re.compile(rb'\bplaylist repeated waitMs (\d+)\b')
+EXTRA = re.compile(rb'\bplaylist last chance (\d+)\b')
+RECOVERY = re.compile(rb'\bplaylist recoveredMs (\d+)\b')
 EPOCH = re.compile(rb'^\s*(\d+\.\d+)')
 
 
-def measure(dest, start, shown, duration, pid, capture_frames=True):
+def measure(dest, start, shown, duration, pid, capture_frames=True, station=1):
     # Keep the first samples even if other apps cause logcat to rotate.
     records = {}
     with (dest / 'screens.tsv').open('w', encoding='utf-8', newline='') as out:
@@ -38,7 +44,10 @@ def measure(dest, start, shown, duration, pid, capture_frames=True):
                 _, data, pic = capture()
             now, lines = timed_shell(f'logcat -d --pid={pid} -v epoch -s {TAG}:D')
             for line in lines.splitlines():
-                if (match := EPOCH.match(line)) and (VIDEO.search(line) or GAP.search(line) or EVENT.search(line)):
+                if (match := EPOCH.match(line)) and (
+                        VIDEO.search(line) or GAP.search(line) or EVENT.search(line)
+                        or BUFFERING.search(line) or RESUMED.search(line)
+                        or REPEAT.search(line) or EXTRA.search(line) or RECOVERY.search(line)):
                     records[line] = int(Decimal(match[1].decode()) * 1000)
             if not capture_frames:
                 continue
@@ -73,15 +82,28 @@ def measure(dest, start, shown, duration, pid, capture_frames=True):
             rows.append([t, 'shown', int(event[2]), event[3].decode(), '', '', '', '', ''])
         elif video := VIDEO.search(line):
             offset, buffer, age = map(int, video.groups()[1:])
-            rows.append([t, 'video', 1, 'native', video[1].decode(),
-                         offset if offset != -9223372036854775807 else '', buffer, age, ''])
+            pace = PACE.search(line)
+            rows.append([t, 'video', station, 'native', video[1].decode(),
+                         offset if offset != -9223372036854775807 else '', buffer, age, '', '', '',
+                         float(pace[1]) if pace else ''])
         elif gap := GAP.search(line):
-            rows.append([t, 'gap', 1, 'native', '', '', '', '', int(gap[1])])
+            rows.append([t, 'gap', station, 'native', '', '', '', '', int(gap[1])])
+        elif BUFFERING.search(line):
+            rows.append([t, 'buffering', station, 'native', '', '', '', '', '', ''])
+        elif resumed := RESUMED.search(line):
+            rows.append([t, 'resumed', station, 'native', '', '', '', '', '', int(resumed[1])])
+        elif repeat := REPEAT.search(line):
+            rows.append([t, 'duplicate', station, 'native', '', '', '', '', '', '', int(repeat[1])])
+        elif extra := EXTRA.search(line):
+            rows.append([t, 'additional', station, 'native', '', '', '', '', '', '', int(extra[1])])
+        elif recovered := RECOVERY.search(line):
+            rows.append([t, 'recovered', station, 'native', '', '', '', '', '', '', int(recovered[1])])
     with (dest / 'live.tsv').open('w', encoding='utf-8', newline='') as out:
         writer = csv.writer(out, delimiter='\t')
         writer.writerow(['since_shown_ms', 'event', 'channel', 'player', 'resolution',
-                         'offset_ms', 'buffer_ms', 'last_frame_ms', 'gap_ms'])
-        writer.writerows(rows)
+                         'offset_ms', 'buffer_ms', 'last_frame_ms', 'gap_ms', 'rebuffer_ms',
+                         'retry_wait_or_recovery_ms', 'speed_target'])
+        writer.writerows(r + [''] * (12-len(r)) for r in rows)
     return rows
 
 
@@ -131,6 +153,13 @@ def run(label, seconds, capture_frames=True):
         rows = measure(dest, start, shown, seconds, pid, capture_frames)
         stats = dict(version=version[1].decode(), pid=pid, requested_seconds=seconds, screenshots=capture_frames,
                      startup_ms=shown-start, **summarize(rows))
+        if tuple(map(int, version[1].split(b'-')[0].split(b'.')[:2])) >= (1, 13):
+            stats.update(duplicates=sum(row[1] == 'duplicate' for row in rows),
+                         additional=sum(row[1] == 'additional' for row in rows),
+                         recovered=sum(row[1] == 'recovered' for row in rows),
+                         rebuffer_count=sum(row[1] == 'buffering' for row in rows),
+                         resumed_count=sum(row[1] == 'resumed' for row in rows),
+                         resumed_buffering_ms=sum(row[9] for row in rows if row[1] == 'resumed'))
         summary = ''.join(f'{key}\t{value}\n' for key, value in stats.items())
         (dest / 'summary.tsv').write_text(summary, encoding='utf-8')
         print(summary, flush=True)

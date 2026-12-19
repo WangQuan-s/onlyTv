@@ -1,8 +1,9 @@
 """Check slow restore, Back, Hunan and recents on the isolated TV.
 
-Run python tests/tv_slow_return.py NEW_LABEL with release 1.9 installed
-and CCTV-1 saved as the last successful channel. Inspect slow16.png for
-the slow connection message and the offer to return to CCTV-1.
+Run python tests/tv_slow_return.py NEW_LABEL with release 1.15 installed
+and CCTV-1 saved as the last successful channel. Requires Hunan Movie
+to take over five seconds on cold launch. Inspect slow49.png for the
+slow connection message and the offer to return to CCTV-1.
 """
 import re
 import shlex
@@ -24,7 +25,7 @@ def run(label):
     require(adb('shell', 'getprop', 'ro.kernel.qemu').strip() == b'1', 'Expected emulator')
     require(b'LiveTv33' in adb('emu', 'avd', 'name').splitlines(), 'Expected LiveTv33')
     pkg = adb('shell', 'dumpsys', 'package', PACKAGE)
-    require(re.search(rb'\bversionName=1\.9\s', pkg), 'Install release 1.9 first')
+    require(re.search(rb'\bversionName=1\.15\s', pkg), 'Install release 1.15 first')
     dest = ROOT / 'build' / 'quality' / label
     dest.mkdir(parents=True, exist_ok=False)
     old = adb('shell', 'getprop', PROP).strip().decode()
@@ -54,7 +55,7 @@ def run(label):
         return image
 
     def shown(start, target, name, hold=0):
-        stamp, seen, player = wait_shown(start, target, 45 if target == 16 else 25)
+        stamp, seen, player = wait_shown(start, target, 45 if target == 49 else 25)
         if stamp is None:
             screen(name + '-failure')
             raise RuntimeError(f'{name}: expected {target}, saw {seen}')
@@ -78,19 +79,19 @@ def run(label):
     try:
         adb('shell', 'setprop', PROP, 'D')
         shown(launch(), 1, 'start01')
-        press('cuuu')
-        screen('select16', 3)
-        shown(press('c'), 16, 'watch16', 2)
+        press('crr')
+        screen('select49', 0)
+        shown(press('c'), 49, 'watch49', 2)
 
         start = launch()
         # Wait from Activity display, not process creation. The app's five
         # second threshold starts during onResume.
         time.sleep(5.4)
-        image = screen('slow16')
+        image = screen('slow49')
         still_loading(start)
-        require(channel(image) is None, 'CCTV-16 already visible before Back')
+        require(channel(image) is None, 'Hunan Movie already visible before Back')
         require(any(is_gold(image, x, y) for x in range(380, 900, 2)
-                    for y in range(510, 557, 2)), 'No return hint, inspect slow16.png')
+                    for y in range(510, 557, 2)), 'No return hint, inspect slow49.png')
         back = press('b')
         note('Back pressed', round((back-start)/1000, 3), 's after relaunch command')
         still_loading(start, back)
@@ -102,7 +103,7 @@ def run(label):
         time.sleep(max(0, 3 - (now-menu)/1000))
         shown(press('c'), 49, 'hunan49')
         shown(press('d'), 50, 'hunan50')
-        # Recents: 50, 49, 01, 16. Left initially highlights the previous one.
+        # Recents: 50, 49, 01. Left initially highlights the previous one.
         press('l')
         screen('recent49', 1)
         press('d')

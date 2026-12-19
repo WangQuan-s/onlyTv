@@ -16,21 +16,12 @@ import time
 from decimal import Decimal
 
 from PIL import ImageChops
+from tv_channels import command, station_rows
 from tv_startup import PACKAGE, ROOT, adb, capture, channel
 
 TAG = 'OnlyTvTiming'
 PROP = 'log.tag.' + TAG
 EVENT = re.compile(rb'\bshown (\d+) (\d+) (native|web)\s*$')
-
-
-def command(previous, target, count):
-    if previous is not None:
-        if (target - previous) % count == 1:
-            return 'input keyevent KEYCODE_DPAD_DOWN'
-        if (previous - target) % count == 1:
-            return 'input keyevent KEYCODE_DPAD_UP'
-    # Two digits, including a leading zero, skip the single-digit countdown.
-    return 'input keyevent ' + ' '.join('KEYCODE_' + d for d in f'{target:02}')
 
 
 def timed_shell(cmd):
@@ -95,7 +86,7 @@ def screenshots(dest, step, hold, start=None, target=None):
     return state, f'{ratio:.2%}', visible
 
 
-def run(args, count):
+def run(args, numbers):
     if adb('shell', 'getprop', 'ro.kernel.qemu').strip() != b'1':
         raise RuntimeError('Expected the isolated TV emulator')
     version = re.search(rb'versionName=(\S+)', adb('shell', 'dumpsys', 'package', PACKAGE))
@@ -115,7 +106,7 @@ def run(args, count):
                   '\tstatus\tpicture\tchanged\tvisible_s\terror', file=log)
             for i, target in enumerate(args.channels):
                 step = f'{i:02}-{"cold" if not i else "to"}{target:02}'
-                cmd = (command(previous, target, count) if i else
+                cmd = (command(previous, target, numbers) if i else
                        f'am start -W -n {PACKAGE}/.TvActivity')
                 previous = start = shown = seen = None
                 player = elapsed = picture = changed = visible = error = ''
@@ -154,10 +145,10 @@ if __name__ == '__main__':
     args = parser.parse_args()
     if not re.fullmatch(r'[a-zA-Z0-9_-]+', args.label):
         parser.error('use letters, digits, hyphens and underscores only')
-    stations = (ROOT / 'app/assets/channels.tsv').read_text(encoding='utf-8').splitlines()
-    count = sum(bool(line.strip()) and not line.startswith('[') for line in stations)
-    if not all(1 <= channel <= count for channel in args.channels):
-        parser.error(f'expected channel numbers from 1 to {count}')
+    numbers = tuple(n for n, _ in station_rows())
+    for requested in args.channels:
+        if requested not in numbers:
+            parser.error(f'channel {requested} is not in the guide')
     if not (0 < args.timeout < math.inf and 0 <= args.hold < math.inf):
         parser.error('expected positive timeout and non-negative hold')
-    run(args, count)
+    run(args, numbers)

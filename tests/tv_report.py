@@ -8,6 +8,7 @@ import csv
 import re
 import statistics
 from PIL import Image
+from tv_channels import station_rows
 from tv_timing import ROOT, EVENT, TAG, adb
 
 
@@ -33,8 +34,7 @@ def video_samples():
 
 def report(label, samples):
     folder = ROOT/'build/quality'/label
-    stations = [line.split('\t')[0] for line in (ROOT/'app/assets/channels.tsv')
-                .read_text(encoding='utf-8').splitlines() if line and not line.startswith('[')]
+    stations = {n: fields[0] for n, fields in station_rows()}
     with (folder/'timings.tsv').open(encoding='utf-8') as raw:
         print(next(raw).strip())
         rows = list(csv.DictReader(raw,delimiter='\t'))
@@ -59,7 +59,7 @@ def report(label, samples):
                 status += '，画面变化小'
             if row['picture']=='black':
                 status += '，黑屏待查'
-            write([f'{no:02}',stations[no-1],method,route,row['elapsed_s'],
+            write([f'{no:02}',stations.get(no, '已移除'),method,route,row['elapsed_s'],
                    row['visible_s'],size,row['changed'],status])
             if no==1 or row['status']!='shown' or row['picture']!='motion' or float(row['visible_s'])>5:
                 print(no,method,status,row['elapsed_s'],row['visible_s'],size,offset)

@@ -1,6 +1,6 @@
-"""Exercise simulated connectivity changes in the 1.9-test APK only.
+"""Exercise simulated connectivity and a transient I/O error in 1.15-test only.
 
-Run python tests/tv_offline.py run19 with CCTV-1 saved. This simulates the
+Run python tests/tv_offline.py run110 with CCTV-1 saved. This simulates the
 signal seen by the app. The emulator must remain online for real playback.
 Only the LiveTv33 emulator started by .tools/start-tv.ps1 is supported. Never
 changes network settings. Production builds have no signal override.
@@ -15,6 +15,7 @@ from tv_timing import EVENT, PACKAGE, PROP, ROOT, TAG, adb, capture, screenshots
 
 LAUNCH = f'am start -W -n {PACKAGE}/.TvActivity'
 SIGNAL = 'log.tag.OnlyTvOffline'
+DROP = 'log.tag.OnlyTvDrop'
 
 
 def require(condition, message):
@@ -29,22 +30,18 @@ def check_device():
     require(b'LiveTv33' in adb('emu', 'avd', 'name').splitlines(), 'Unexpected AVD')
     pkg = adb('shell', 'dumpsys', 'package', PACKAGE)
     version = re.search(rb'\bversionName=(\S+)', pkg)
-    require(version and version[1] == b'1.9-test', 'Only the 1.9-test APK may be used')
+    require(version and version[1] == b'1.15-test', 'Only the 1.15-test APK may be used')
 
 
 def key(name):
     return timed_shell('input keyevent KEYCODE_' + name)[0]
 
 
-def playback_log():
-    return [line for line in adb('logcat', '-d', '-s', TAG + ':D').splitlines()
-            if EVENT.search(line) or b'video ' in line]
-
-
 def run(dest, log):
     check_device()
     original = adb('shell', 'getprop', PROP).strip().decode()
     signal = adb('shell', 'getprop', SIGNAL).strip().decode()
+    drop = adb('shell', 'getprop', DROP).strip().decode()
 
     def note(*args):
         print(*args, flush=True)
@@ -56,6 +53,21 @@ def run(dest, log):
         require(adb('shell', 'getprop', SIGNAL).strip() == value.encode(), 'Signal override failed')
         note('Simulated offline' if offline else 'Simulated online', start)
         return start
+
+    def entries():
+        return adb('logcat', '-d', f'--pid={pid}', '-s', TAG + ':D').splitlines()
+
+    def playback_log():
+        return [line for line in entries() if EVENT.search(line) or b'video ' in line]
+
+    def wait_signal(marker, previous):
+        # A second disconnection must not reuse the first grace-period event.
+        end = time.monotonic() + 8
+        while time.monotonic() < end:
+            if any(marker in line and line not in previous for line in entries()):
+                return
+            time.sleep(.08)
+        raise RuntimeError(f'No new {marker.decode()} event')
 
     def shot(label, focus=None):
         time.sleep(.55)
@@ -74,18 +86,57 @@ def run(dest, log):
         stamp, seen, player = wait_shown(start, target, 24)
         require(stamp is not None, f'{label}: expected {target}, saw {seen}')
         note(label, target, player, f'{(stamp-start)/1000:.3f}s')
+        require(player == 'native', f'{label}: expected native playback, got {player}')
 
     def motion(label):
         state, ratio, _ = screenshots(dest, label, 2)
         note(label, state, ratio)
         require(state != 'black', f'{label}: black frame')
 
+    def check_short_outage():
+        before = set(entries())
+        simulate(True)
+        wait_signal(b'signal grace', before)
+        # Restore immediately after the app has actually observed the outage.
+        simulate(False)
+        after = set(entries())
+        time.sleep(1.6)
+        motion('02-short-outage')
+        lines = entries()
+        require(not any(EVENT.search(line) or b'page 2 ' in line
+                        for line in lines if line not in before), 'Short outage restarted playback')
+        require(any(b'video ' in line and line not in after for line in lines),
+                'No fresh native playback statistics after short outage')
+        note('Short outage passed without a new shown event')
+
+    def disconnect(label):
+        before = set(entries())
+        simulate(True)
+        wait_signal(b'signal grace', before)
+        time.sleep(9.0)
+        shot(label)
+
+    def check_drop():
+        before = set(entries())
+        start, _ = timed_shell('setprop ' + DROP + ' D')
+        wait_signal(b'signal drop', before)
+        adb('shell', 'setprop', DROP, 'I')
+        shown(start, 2, 'io-recovery')
+        motion('02-io-recovery')
+        lines = [line for line in entries() if line not in before]
+        require(sum(b'signal drop' in line for line in lines) == 1, 'Repeated injection')
+        require(sum(bool(EVENT.search(line)) for line in lines) == 1, 'Unexpected restart count')
+        require(not any(b'page 2 ' in line for line in lines), 'I/O error switched to web')
+        note('Single simulated I/O error recovered on CCTV-2 without web fallback')
+
     try:
-        note('onlyTv 1.9-test, simulated connectivity signal, real media playback')
+        note('onlyTv 1.15-test, simulated connectivity and I/O error, real media playback')
         adb('shell', 'setprop', PROP, 'D')
         adb('shell', 'am', 'force-stop', PACKAGE)
+        adb('shell', 'setprop', DROP, 'I')
         simulate(True)
         start, _ = timed_shell(LAUNCH)
+        pid = int(adb('shell', 'pidof', PACKAGE).strip())
         shot('01-offline')
         key('DPAD_DOWN')
         shot('02-offline')
@@ -101,9 +152,12 @@ def run(dest, log):
         shot('menu-dismissed', 0)
         motion('02-recovered')
 
-        simulate(True)
-        time.sleep(1.5)
-        shot('02-disconnected')
+        check_short_outage()
+        disconnect('02-persistent-outage')
+        shown(simulate(False), 2, 'persistent-recovery')
+        motion('02-after-persistent')
+        check_drop()
+        disconnect('02-disconnected')
         key('HOME')
         time.sleep(1)
         shot('home')
@@ -126,9 +180,12 @@ def run(dest, log):
         raise
     finally:
         try:
-            adb('shell', 'setprop ' + SIGNAL + ' ' + shlex.quote(signal))
+            adb('shell', 'setprop ' + DROP + ' ' + shlex.quote(drop))
         finally:
-            adb('shell', 'setprop ' + PROP + ' ' + shlex.quote(original))
+            try:
+                adb('shell', 'setprop ' + SIGNAL + ' ' + shlex.quote(signal))
+            finally:
+                adb('shell', 'setprop ' + PROP + ' ' + shlex.quote(original))
     note('PASS')
 
 

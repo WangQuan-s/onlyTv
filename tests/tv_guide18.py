@@ -48,10 +48,10 @@ def run(label):
         screen('recent',1)
         shown(press('c'),2,'previous')
         shown(press('u'),1,'before-cancel')
-        press('cuuu')
-        screen('sixteen',3)
+        press('crr')
+        screen('movie',0)
         press('c')
-        assert channel(screen('loading16',delay=.8)) is None
+        assert channel(screen('loading49',delay=.8)) is None
         shown(press('b'),1,'cancelled')
         shown(press('ddd'),4,'rapid')
         press('l')
