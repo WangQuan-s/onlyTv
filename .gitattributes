@@ -10,4 +10,4 @@
 *.png binary
 *.pdf binary
 # Preserve the exact bytes packaged by AAPT for the bundled web player.
-/app/assets/* -text !eol
+/app/assets/* -text !eol whitespace=cr-at-eol

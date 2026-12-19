@@ -7,35 +7,47 @@ import java.text.SimpleDateFormat;
 import java.util.*;
 
 final class Guide extends View {
-    static final int LOADING=0, PLAYING=1, ERROR=2, NO_ENGINE=3;
-    static final int ROWS=6, H=73, Y=180;
+    static final int LOADING=0, PLAYING=1, ERROR=2, NO_ENGINE=3, OFFLINE=4;
+    static final int ROWS=ChannelMenu.ROWS, H=73, Y=180, WIDTH=576;
     private static final String[] TABS = {"中央台","卫视","湖南台"};
-    private static final int TAB_LEFT = 48, TAB_WIDTH = 407;
+    private static final int TAB_LEFT = 48, TAB_WIDTH = 480;
     static final int GOLD=0xffffd164, DARK=0xff0c1b2c, WHITE=0xfffafbff, LIGHT=0xffc4d2e2;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Channels list;
+    private final ChannelMenu choices;
     private final TvActivity tv;
     private final SimpleDateFormat clock = new SimpleDateFormat("HH:mm",Locale.CHINA);
     private final Shader backdrop = new RadialGradient(640,250,810,0xff193f57,0xff07121f, Shader.TileMode.CLAMP);
-    private final Shader panel = new LinearGradient(0,0,460,720,0xff132d43,0xff0a1424, Shader.TileMode.CLAMP);
-    private final Shader fade = new LinearGradient(500,0,630,0,0x80061021,0x00061021, Shader.TileMode.CLAMP);
-    private final Shader strip = new LinearGradient(0,510,0,720,0x00101b2b,0xed050e1a,Shader.TileMode.CLAMP);
+    private final Shader panel = new LinearGradient(0,0,WIDTH,720,0xff153750,0xff081523, Shader.TileMode.CLAMP);
+    private final Shader fade = new LinearGradient(WIDTH,0,WIDTH+90,0,0x80061021,0x00061021, Shader.TileMode.CLAMP);
     private final Path triangle = new Path();
     private float sy;
-    private final String appName;
+    private final Runnable updateClock = this::invalidate;
 
     int mode;
-    boolean menu, badge, alternate;
+    boolean menu, badge, alternate, retrying;
+    private long began;
     String notice="", numbers="";
 
-    Guide(TvActivity tv, Channels list) {
+    Guide(TvActivity tv, Channels list, ChannelMenu choices) {
         super(tv);
         this.tv = tv;
         this.list = list;
+        this.choices = choices;
         setFocusable(true);
         setFocusableInTouchMode(true);
-        appName = tv.getTitle().toString();
-        setContentDescription(appName + "。按上下键换台，按确定键打开选台菜单。");
+        setContentDescription(tv.getTitle() + "。上下键换台，确定键打开频道表，左键查看最近看的台。");
+    }
+    private boolean slowConnection() { return SystemClock.elapsedRealtime() - began >= 5000; }
+    int backChannel() {
+        boolean offer = mode == ERROR || mode == NO_ENGINE || (mode == LOADING && slowConnection());
+        return offer && notice.isEmpty() ? choices.slowReturn() : choices.returnTo();
+    }
+    void connecting() {
+        began = SystemClock.elapsedRealtime();
+        mode = LOADING;
+        badge = alternate = retrying = false;
+        invalidate();
     }
     private void rect(Canvas c,float x,float y,float w,float h,float radius,int color) {
         paint.setColor(color);
@@ -93,30 +105,43 @@ final class Guide extends View {
             c.drawColor(DARK);
             grad(c,backdrop,0,0,1280,720);
             if (!menu) {
-                logo(c,640,208,2.05f);
-                middle(c,ch.number()+"    "+ch.label(),640,326,49,WHITE,true);
+                logo(c,640,184,1.86f);
+                middle(c,ch.number()+"    "+ch.label(),640,287,50,WHITE,true);
                 if (mode==LOADING) {
-                    middle(c,alternate?"正在尝试备用线路":"正在连接直播",640,409,30,LIGHT,false);
+                    boolean slow = slowConnection();
+                    middle(c,alternate ? "正在尝试备用线路" : slow ? "这个台连接较慢，请稍等" :
+                        "正在连接直播",640,373,33,slow ? GOLD : LIGHT,false);
                     int phase = (int)(SystemClock.uptimeMillis()/340%3);
-                    for (int i=0;i<3;i++) rect(c,611+i*23,460,11,11,6,i==phase?GOLD:0xff587186);
+                    for (int i=0;i<3;i++) rect(c,611+i*23,425,11,11,6,i==phase?GOLD:0xff587186);
                     postInvalidateDelayed(340);
+                } else if (mode==OFFLINE) {
+                    middle(c,"网络已断开",640,370,39,GOLD,true);
+                    middle(c,"连上网络后会自动播放",640,433,31,WHITE,false);
                 } else {
-                    middle(c,mode==NO_ENGINE?"电视缺少可用的网页播放器":"暂时无法播放",640,412,35,GOLD,true);
-                    middle(c,mode==NO_ENGINE?"请更新系统的 Android WebView，或使用安卓电视盒":
-                        "请检查网络，部分节目可能受地区或版权限制",640,478,26,LIGHT,false);
+                    middle(c,mode==NO_ENGINE?"本台需要网页播放器":"这个台暂时无法播放",640,370,37,GOLD,true);
+                    middle(c,mode==NO_ENGINE?"请更新电视的网页组件，或先看其他台":
+                        retrying ? "稍后会自动重试" : "请检查网络，或先看其他台",640,433,30,LIGHT,false);
                 }
-                middle(c,mode==LOADING?"上下键换台       确定键选台":"左右键重试       确定键选台       上下键换台",640,625,27,WHITE,true);
+                int back = backChannel();
+                if (back >= 0 && notice.isEmpty()) {
+                    Channels.Station last = list.at(back);
+                    rect(c,340,497,600,74,18,0xff1c3b50);
+                    middle(c,"按返回键看  "+last.number()+"  "+last.name,640,533,32,GOLD,true);
+                }
+                String keys = mode==LOADING && choices.last()>=0 ? "上下键换台       确定键选台       左键看最近" :
+                    mode==LOADING || mode==OFFLINE ? "上下键换台       确定键选台" :
+                    "左右键重试       确定键选台       上下键换台";
+                middle(c,keys,640,633,29,WHITE,true);
             } else {
-                logo(c,890,272,1.65f);
-                middle(c,ch.label(),890,365,41,WHITE,true);
-                middle(c,mode==LOADING?"正在连接直播":"暂时无法播放",890,431,28,LIGHT,false);
+                logo(c,928,272,1.65f);
+                middle(c,ch.label(),928,365,41,WHITE,true);
+                middle(c,mode==LOADING?"正在连接直播":mode==OFFLINE?"联网后自动播放":"暂时无法播放",928,431,30,LIGHT,false);
             }
         } else if (badge && !menu) {
-            grad(c,strip,0,510,1280,720);
-            rect(c,56,596,84,62,14,GOLD);
-            middle(c,ch.number(),98,626,37,DARK,true);
-            start(c,ch.label(),163,626,37,WHITE,true);
-            text(c,"上下键换台    确定键选台",1222,628,27,WHITE,true,Paint.Align.RIGHT);
+            rect(c,390,40,500,86,21,0xf3091929);
+            rect(c,402,52,84,62,14,GOLD);
+            middle(c,ch.number(),444,82,37,DARK,true);
+            middle(c,ch.label(),686,82,36,WHITE,true);
         }
         if (menu) drawList(c);
         if (!numbers.isEmpty()) {
@@ -129,44 +154,52 @@ final class Guide extends View {
         }
         c.restore();
     }
+    String tabLabel(int group) { return group < 0 ? "最近" : TABS[group]; }
+    private int startTab() { return choices.hasRecent() ? -1 : 0; }
     int tabAt(float x) {
-        return Math.max(0,Math.min(list.groups()-1,(int)((x-TAB_LEFT)*list.groups()/TAB_WIDTH)));
+        int column = (int)((x-TAB_LEFT)*(list.groups()-startTab())/TAB_WIDTH);
+        return Math.max(startTab(),Math.min(list.groups()-1,column+startTab()));
     }
     private void drawList(Canvas c) {
-        grad(c,panel,0,0,500,720);
-        grad(c,fade,500,0,630,720);
-        logo(c,77,64,.80f);
-        start(c,appName,112,64,34,WHITE,true);
-        text(c,clock.format(new Date()),450,65,26,LIGHT,false,Paint.Align.RIGHT);
+        grad(c,panel,0,0,WIDTH,720);
+        grad(c,fade,WIDTH,0,WIDTH+90,720);
+        logo(c,72,64,.84f);
+        Channels.Station current = list.at(list.current);
+        start(c,mode == PLAYING ? "在看  "+current.number()+"  "+current.name : "选择频道",114,64,30,WHITE,true);
+        text(c,clock.format(new Date()),524,65,28,LIGHT,false,Paint.Align.RIGHT);
+        removeCallbacks(updateClock);
+        postDelayed(updateClock,60000-System.currentTimeMillis()%60000);
         rect(c,TAB_LEFT,107,TAB_WIDTH,57,15,0xff081726);
-        float tabWidth = (float)TAB_WIDTH/list.groups();
-        for (int g=0; g<list.groups(); g++) {
-            boolean selected = g==list.group();
-            float x = TAB_LEFT + g*tabWidth;
+        float tabWidth = (float)TAB_WIDTH/(list.groups()-startTab());
+        for (int g=startTab(); g<list.groups(); g++) {
+            boolean selected = g==choices.tab();
+            float x = TAB_LEFT + (g-startTab())*tabWidth;
             if (selected) rect(c,x+3,110,tabWidth-6,51,12,0xff32536b);
-            middle(c,TABS[g],x+tabWidth/2,135,28,selected?GOLD:LIGHT,selected);
+            middle(c,tabLabel(g),x+tabWidth/2,135,29,selected?GOLD:LIGHT,selected);
         }
-        int top = list.top(ROWS);
-        for (int r=0; r<ROWS && top+r<list.limit(); r++) {
-            int i = r+top;
-            boolean focus = i==list.cursor;
+        for (int r=0; r<ROWS; r++) {
+            int i = choices.item(r);
+            if (i < 0) break;
+            boolean focus = i==choices.focus();
             int y = Y + r*H + H/2;
             Channels.Station ch = list.at(i);
-            if (focus) rect(c,48,y-33,407,66,13,GOLD);
+            if (focus) rect(c,48,y-33,TAB_WIDTH,66,13,GOLD);
             int fg = focus ? DARK : WHITE;
             int sub = focus ? 0xff433611 : LIGHT;
-            middle(c,ch.number(),88,y,28,sub,true);
-            start(c,ch.name,133,y,31,fg,true);
-            if (!ch.detail.isEmpty()) text(c,ch.detail,412,y,24,sub,false,Paint.Align.RIGHT);
-            if (i==list.current && mode==PLAYING) play(c,432,y,9,focus ? DARK:GOLD);
+            middle(c,ch.number(),88,y,31,sub,true);
+            start(c,ch.name,133,y,35,fg,true);
+            if (!ch.detail.isEmpty()) text(c,ch.detail,481,y,28,sub,false,Paint.Align.RIGHT);
+            if (i==list.current && mode==PLAYING) play(c,503,y,10,focus ? DARK:GOLD);
         }
-        int length = list.limit() - list.first();
+        int length = choices.size();
         if (length > ROWS) {
             float unit = (ROWS*H-12f)/length;
-            rect(c,467,Y+6,4,ROWS*H-12,2,0xff294258);
-            rect(c,467,Y+6+unit*(top-list.first()),4,ROWS*unit,2,LIGHT);
+            rect(c,541,Y+6,6,ROWS*H-12,3,0xff294258);
+            rect(c,541,Y+6+unit*choices.firstRow(),6,ROWS*unit,3,LIGHT);
+        } else if (choices.tab()<0 && length<5) {
+            middle(c,"这里会记住最近看的台",288,534,27,LIGHT,false);
         }
-        middle(c,"左右换分类    上下选台    确定观看",253,659,24,LIGHT,false);
+        middle(c,"左右分类   上下选台   确定观看   返回收起",288,653,26,WHITE,true);
     }
     @Override public boolean onTouchEvent(MotionEvent e) {
         float scale = Math.min(getWidth()/1280f,getHeight()/720f);

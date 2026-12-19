@@ -4,6 +4,7 @@ import android.annotation.SuppressLint;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.*;
+import android.util.Log;
 import android.view.View;
 import android.webkit.*;
 import android.widget.FrameLayout;
@@ -11,15 +12,19 @@ import java.util.regex.*;
 
 final class LivePlayer {
     interface Listener {
-        void onLoading(int source);
+        void onLoading(int source, boolean backup);
         void onPlaying(int source);
         void onFailure(boolean engineMissing);
     }
     private final FrameLayout layer;
     private final String probe;
     private final Listener listener;
+    private final DirectPlayer direct;
+    private boolean nativeActive;
     private final Handler timer = new Handler(Looper.getMainLooper());
     private WebView view;
+    private final GuidePage preview;
+    private TvPage startingPage;
     private Channels.Station station;
     private int first, attempt, source, generation, errors;
     private long lastTime, lastMotion, began;
@@ -29,20 +34,60 @@ final class LivePlayer {
     private static final long SWITCH_TIMEOUT_MS = 12000;
     private int pendingProbe;
     private static final long STALL_TIMEOUT_MS = 17000;
-    private String checkPage, monitorPage;
-    private boolean inPage, autoHd, pageReady, attached, retryStartup;
+    private String installProbe, checkPage, monitorPage;
+    private boolean probeReady, sawFrame;
+    private boolean inPage, autoHd, pageReady, attached, retryStartup, fromGuide;
     private long selectionStart;
     private static final String YSP = "www.yangshipin.cn";
     private static final String MANGO = "www.mgtv.com";
+    private static final String CCTV = "tv.cctv.com";
+    private static final String SHANXI = "www.sxrtv.com";
+    private static final String TIMING = "OnlyTvTiming";
+    private void trace(String phase) {
+        if (Log.isLoggable(TIMING,Log.DEBUG))
+            Log.d(TIMING,"page " + station.no + " " + source + " " + phase + " "
+                + (SystemClock.elapsedRealtime()-selectionStart));
+    }
+    private static final long PAUSE_LIMIT_MS = 12000;
+    private long pausedAt;
+
+    // Keep only an already verified player for brief trips to the TV home
+    // screen. Explicit exit, a slow return or an unfinished tune starts fresh.
+    void background() {
+        if (view == null || !canReuse(station,source)) {
+            stop();
+            return;
+        }
+        final int id = ++generation;
+        timer.removeCallbacksAndMessages(null);
+        pausedAt = SystemClock.elapsedRealtime();
+        view.evaluateJavascript("window.__jkSwitch && window.__jkSwitch.suspend && window.__jkSwitch.suspend()",r -> {
+            if (id == generation && pausedAt != 0 && !"true".equals(r)) stop();
+        });
+        view.onPause();
+        timer.postDelayed(this::stop,PAUSE_LIMIT_MS);
+    }
+    void foreground() {
+        if (pausedAt == 0) return;
+        if (view == null || SystemClock.elapsedRealtime()-pausedAt >= PAUSE_LIMIT_MS) {
+            stop();
+            return;
+        }
+        pausedAt = 0;
+        timer.removeCallbacksAndMessages(null);
+        view.onResume();
+        view.evaluateJavascript("window.__jkSwitch && window.__jkSwitch.resume && window.__jkSwitch.resume()",null);
+    }
 
     // Invalidate outstanding callbacks immediately, but keep an active TV page
     // through the short D-pad repeat window. Never keep two players running.
     void prepare() {
         ++generation;
+        if (nativeActive) stop();
         timer.removeCallbacksAndMessages(null);
         if (view == null) return;
         String host = Uri.parse(station.pages[source]).getHost();
-        if (!playing || (!YSP.equals(host) && !MANGO.equals(host))) {
+        if (!playing || (!YSP.equals(host) && !MANGO.equals(host) && !CCTV.equals(host))) {
             stop();
             return;
         }
@@ -63,10 +108,28 @@ final class LivePlayer {
         this.layer = layer;
         this.probe = probe;
         this.listener = listener;
+        preview = new GuidePage(layer.getContext());
+        direct = new DirectPlayer(layer, new DirectPlayer.Listener() {
+            @Override public void onPlaying() {
+                listener.onPlaying(-1);
+            }
+            @Override public void onFailed() {
+                nativeActive = false;
+                preview.clear();
+                launch(false);
+            }
+        });
     }
     void stop() {
         ++generation;
+        if (nativeActive) direct.stop();
+        nativeActive = false;
+        pausedAt = 0;
         timer.removeCallbacksAndMessages(null);
+        if (startingPage != null) {
+            startingPage.cancel();
+            startingPage = null;
+        }
         WebView old = view;
         view = null;
         if (old != null) {
@@ -81,6 +144,10 @@ final class LivePlayer {
         Uri target = Uri.parse(selected.pages[choice]);
         String host = target.getHost();
         String page = view.getUrl();
+        // CCTV has a separate page for each station. Only a return to the
+        // exact same document can preserve its player.
+        if (CCTV.equals(host)) return selected == station && choice == source &&
+            selected.pages[choice].equals(page);
         // A quick down/up during key debounce may land back on the same
         // station. Recheck its identity and progress without reloading it.
         return page != null &&
@@ -92,16 +159,31 @@ final class LivePlayer {
         int hd = selected.preferredPage(0,false);
         return selected.isHdPage(hd) && canReuse(selected,hd);
     }
+    void browse(Channels.Station item) {
+        // Prepare Mango only while browsing its group from a native channel.
+        if (!nativeActive || item == null || item.directUrl != null) {
+            preview.clear();
+            return;
+        }
+        preview.focus(item.pages[0]);
+    }
     void tune(Channels.Station selected, int preferred) {
         int choice = Channels.wrap(preferred,selected.pages.length);
         boolean keep = canReuse(selected,choice);
+        boolean resumeBackup = keep && selected == station && choice == source;
         if (!keep) stop();
         station = selected;
         first = choice;
         attempt = 0;
         reconnected = false;
         retryStartup = false;
-        launch(keep);
+        if (station.directUrl != null && !resumeBackup) {
+            preview.clear();
+            if (keep) stop();
+            playing = false;
+            nativeActive = true;
+            direct.start(station);
+        } else launch(keep);
     }
     private void next() {
         stop();
@@ -147,9 +229,16 @@ final class LivePlayer {
         String url = station.pages[source];
         final Uri entry = Uri.parse(url);
         final String host = entry.getHost();
+        GuidePage.Ready ready = keep ? null : preview.take(url);
+        final TvPage startup = !keep && YSP.equals(host) && attempt < station.pages.length
+            ? TvPage.begin(url, DESKTOP + "120.0.0.0 Safari/537.36") : null;
+        startingPage = startup;
         inPage = keep;
+        fromGuide = ready != null;
         autoHd = station.isHdPage(source) && station.pages.length > 1 && attempt == 0;
         selectionStart = SystemClock.elapsedRealtime();
+        trace(fromGuide ? "prepared" : keep ? "reuse" : "open");
+        if (SHANXI.equals(host) && attempt == 0) retryStartup = true;
         String pid = entry.getQueryParameter("pid");
         String task = "{id:" + id + ",fast:" + keep +
             ",autoHd:" + autoHd +
@@ -157,25 +246,31 @@ final class LivePlayer {
             ",pid:" + org.json.JSONObject.quote(pid == null ? "" : pid) +
             ",name:" + org.json.JSONObject.quote(channelLabel(station));
         String guard = "";
-        if ("tv.cctv.com".equals(host)) {
+        if (CCTV.equals(host)) {
             String prefix = entry.getPath().replace("m/index.shtml","");
             guard = "location.pathname.indexOf(" + org.json.JSONObject.quote(prefix) + ") !== 0 ? -1 : ";
         }
-        String call = guard + probe.trim() + "(" + task;
-        checkPage = call + ",playing:false})";
+        // Send the full script once per document. A navigation clears the
+        // window, in which case the small call asks us to install it again.
+        probeReady = false;
+        String call = guard + "typeof window.__onlyTvProbe !== 'function' ? -9 : window.__onlyTvProbe(" + task;
+        checkPage = call + ",playing:false,confirm:true})";
+        installProbe = "window.__onlyTvProbe=" + probe.trim() + "; " + checkPage;
         // A live adjustment can move the clock. Only enable it after two
         // naturally advancing samples confirmed the new channel is playing.
         monitorPage = call + ",playing:true})";
-        listener.onLoading(source);
+        listener.onLoading(source,station.directUrl != null || attempt != 0);
         playing = false;
         pageReady = false;
         attached = false;
+        sawFrame = false;
         lastTime = -1;
         errors = 0;
         if (!keep) {
             try {
-                view = new WebView(layer.getContext());
+                view = ready != null ? ready.view : new WebView(layer.getContext());
             } catch (RuntimeException | LinkageError missing) {
+                stop();
                 listener.onFailure(true);
                 return;
             }
@@ -187,9 +282,9 @@ final class LivePlayer {
             view.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
             WebSettings s = view.getSettings();
             s.setJavaScriptEnabled(true);
-            // Channel logos and page thumbnails compete with the startup
-            // requests. Yangshipin channel selection only uses text and pid.
-            if (YSP.equals(host) && attempt < station.pages.length) s.setBlockNetworkImage(true);
+            // Channel logos and page thumbnails compete with startup requests.
+            if ((YSP.equals(host) || CCTV.equals(host) || MANGO.equals(host) || SHANXI.equals(host))
+                    && attempt < station.pages.length) s.setBlockNetworkImage(true);
             s.setDomStorageEnabled(true);
             s.setMediaPlaybackRequiresUserGesture(false);
             s.setAllowFileAccess(false);
@@ -200,18 +295,21 @@ final class LivePlayer {
             s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
             s.setUseWideViewPort(false);
             s.setLoadWithOverviewMode(false);
-            String ua = s.getUserAgentString();
-            if (!host.equals("tv.cctv.com")) {
-                // Request the TV-sized desktop page. The phone site links to its separate app.
-                Matcher chrome = Pattern.compile("Chrome/([0-9.]+)").matcher(ua);
-                s.setUserAgentString(DESKTOP + (chrome.find() ? chrome.group(1) : "100.0.0.0") + " Safari/537.36");
-            } else if (!ua.contains("Mobile")) {
-                s.setUserAgentString(ua + " Mobile");
-            }
+            if (ready == null) desktopAgent(s,host);
             view.setWebChromeClient(new WebChromeClient());
             layer.addView(view,new FrameLayout.LayoutParams(-1,-1));
         }
+        // The opaque loading guide covers the page until frames advance.
+        // Keep the underlying WebView drawable while the decoder starts.
         view.setWebViewClient(new WebViewClient() {
+            @Override public void onPageCommitVisible(WebView w, String link) {
+                if (id == generation && view == w) trace("document");
+            }
+            @Override public WebResourceResponse shouldInterceptRequest(WebView w, WebResourceRequest req) {
+                if (startup != null && req.isForMainFrame() && "GET".equals(req.getMethod()) &&
+                        url.equals(req.getUrl().toString())) return startup.response();
+                return null;
+            }
             @Override public boolean shouldOverrideUrlLoading(WebView w, String link) {
                 return !allowed(link,host);
             }
@@ -239,9 +337,10 @@ final class LivePlayer {
                 return true;
             }
         });
-        if (!keep) view.loadUrl(url);
+        if (ready != null) ready.activate();
+        else if (!keep) view.loadUrl(url);
         lastMotion = SystemClock.elapsedRealtime();
-        timer.postDelayed(tick,keep ? 0 : 290);
+        timer.postDelayed(tick,keep ? 0 : 150);
     }
     private void reopen(int id) {
         timer.post(() -> {
@@ -259,16 +358,22 @@ final class LivePlayer {
             // Give an attached decoder time to render. Don't wait out an
             // empty HD page when CCTV-1 has an independent backup.
             long startLimit = START_TIMEOUT_MS;
-            if (station.no == 1 && station.pages.length > 1) {
+            boolean dual = (station.no == 1 || station.no == 16) && station.pages.length > 1;
+            // A slow but correctly selected Olympic channel can take over
+            // 20s to decode. Cut short only a page with no sign of progress.
+            if (station.no == 16 && dual && attempt == 0 && !attached && !pageReady)
+                startLimit = 22000;
+            if (station.no == 43 && retryStartup && !attached) startLimit = 10000;
+            if (station.no == 1 && dual) {
                 if (attempt == 0) startLimit = attached ? 18000 : pageReady ? 15500 : 10500;
                 else if (retryStartup && attempt == 1) startLimit = attached ? 24000 : 16000;
-                if (lastTime >= 0) startLimit = 5000;
+                if (sawFrame) startLimit = 5000;
             }
-            long limit = playing ? stallLimit : inPage ? SWITCH_TIMEOUT_MS : startLimit;
+            long limit = playing ? stallLimit : inPage || fromGuide ? SWITCH_TIMEOUT_MS : startLimit;
             if (now-lastMotion > limit) {
-                if (inPage) reopen(generation);
+                if (inPage || (fromGuide && !playing)) reopen(generation);
                 else {
-                    if (!playing && station.no == 1 && attempt == 0 && station.pages.length > 1)
+                    if (!playing && dual && attempt == 0)
                         retryStartup = true;
                     next();
                 }
@@ -277,30 +382,37 @@ final class LivePlayer {
             // A slow TV may stall in WebView for seconds. Keep the watchdog alive
             // but never queue an entire backlog of JavaScript while it is busy.
             final int id = generation;
-            timer.postDelayed(this,playing ? 2500 : (lastTime >= 0 ? 100 : 180));
+            timer.postDelayed(this,playing ? 2500 : (sawFrame ? 75 : 140));
             if (pendingProbe == id) return;
             pendingProbe = id;
-            view.evaluateJavascript(playing ? monitorPage : checkPage, result -> {
+            view.evaluateJavascript(!probeReady ? installProbe : playing ? monitorPage : checkPage, result -> {
                 if (id != generation || view == null) return;
                 pendingProbe = 0;
                 if (result == null) return;
                 try {
                     long t = Long.parseLong(result);
-                    if (t == -8 && station.no == 1 && !playing) {
+                    probeReady = t != -9;
+                    if (!probeReady) return;
+                    if (t == -8 && dual && !playing) {
                         if (attempt == 1 && station.isHdPage(first)) retryStartup = true;
                         failed(id);
                         return;
                     }
-                    if (t == -7) pageReady = true;
+                    if (t == -7 && !pageReady) {
+                        pageReady = true;
+                        trace("matched");
+                    }
                     if (t == -6 && playing && autoHd) {
                         failed(id);
                         return;
                     }
                     // The new row is selected and its player has a media source.
                     // Keep buffering normally instead of restarting a slow decoder.
-                    if (t == -5 || t >= 0) {
+                    if (t == -5 || t == -10 || t >= 0) {
+                        if (!attached) trace("attached");
                         attached = true;
                         inPage = false;
+                        fromGuide = false;
                     }
                     if (inPage && (t == -4 ||
                             (t == -3 && SystemClock.elapsedRealtime()-selectionStart > 4500))) {
@@ -312,17 +424,22 @@ final class LivePlayer {
                         if (inPage && !playing) reopen(id); else failed(id);
                         return;
                     }
+                    if (t == -10 && !sawFrame) {
+                        // Give one grace period to a decoder that just started.
+                        sawFrame = true;
+                        trace("frame");
+                        lastMotion = SystemClock.elapsedRealtime();
+                        timer.removeCallbacks(this);
+                        timer.postDelayed(this,75);
+                    }
                     if (t >= 0) {
-                        // Do not drop a slow source just as the decoder delivers its first frame.
-                        if (lastTime < 0) {
-                            lastMotion = SystemClock.elapsedRealtime();
-                            timer.removeCallbacks(this);
-                            timer.postDelayed(this,100);
-                        }
-                        if (lastTime >= 0 && t > lastTime) {
+                        // The startup probe already saw two advancing samples
+                        // on the same video with no intervening seek or stall.
+                        if (!playing || t > lastTime) {
                             lastMotion = SystemClock.elapsedRealtime();
                             if (!playing) {
                                 playing = true;
+                                fromGuide = false;
                                 retryStartup = false;
                                 inPage = false;
                                 began = lastMotion;
@@ -335,4 +452,11 @@ final class LivePlayer {
             });
         }
     };
+    static void desktopAgent(WebSettings settings, String host) {
+        String ua = settings.getUserAgentString();
+        if (!CCTV.equals(host)) {
+            Matcher chrome = Pattern.compile("Chrome/([0-9.]+)").matcher(ua);
+            settings.setUserAgentString(DESKTOP + (chrome.find() ? chrome.group(1) : "100.0.0.0") + " Safari/537.36");
+        } else if (!ua.contains("Mobile")) settings.setUserAgentString(ua + " Mobile");
+    }
 }

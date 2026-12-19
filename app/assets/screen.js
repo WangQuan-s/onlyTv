@@ -1,14 +1,34 @@
 (function (task) {
   // Ask the broadcaster's player to play inline. Do not extract media URLs.
-  if (!document.body) return -1;
   if (location.protocol !== 'https:' || location.hostname !== task.host) return -1;
   var mango = task.host === 'www.mgtv.com';
   var ysp = location.hostname === 'www.yangshipin.cn';
   var cctv = location.hostname === 'tv.cctv.com';
+  var shanxi = location.hostname === 'www.sxrtv.com';
+  // Let the browser negotiate the next connections while parsing the page.
+  // This does not fetch another programme, script or playlist.
+  if (document.head && !window.__onlyTvWarm && (ysp || cctv || mango || shanxi)) {
+    window.__onlyTvWarm = true;
+    var hosts = ysp ? ['capi.yangshipin.cn','player-api.yangshipin.cn',
+      'aatc-api.yangshipin.cn','h5access.yangshipin.cn'] : mango ?
+      ['pcweb.api.mgtv.com','pcweb2.api.mgtv.com','web-disp.titan.mgtv.com'] : shanxi ?
+      ['apphhplushttps.sxrtv.com','livehhhttps.sxrtv.com'] :
+      ['vdnx.live.cntv.cn'];
+    for (var n=0; n<hosts.length; n++) {
+      var hint = document.createElement('link');
+      hint.rel = 'preconnect';
+      hint.href = 'https://' + hosts[n];
+      hint.crossOrigin = 'anonymous';
+      document.head.appendChild(hint);
+    }
+  }
+  if (!document.body) return -1;
   var one = task.name === 'CCTV1' && (ysp || cctv);
+  var sixteen = task.name === 'CCTV16-HD' && (ysp || cctv);
+  if (sixteen && cctv && (location.pathname || '').indexOf('/live/cctv16/') !== 0) return -1;
   // The CCTV page may explicitly say this programme is unavailable instead
   // of creating a video element. No amount of buffering will resolve that.
-  if (one && cctv && !task.playing &&
+  if ((one || sixteen) && cctv && !task.playing &&
       (document.body.innerText || '').indexOf('暂不支持播放该时段内容') >= 0) return -8;
   var migu = location.hostname === 'www.miguvideo.com';
   if (location.hostname === 'www.gstv.com.cn') {
@@ -30,6 +50,7 @@
   var state = window.__jkSwitch;
   if (!state || state.id !== task.id) {
     if (state && state.release) state.release();
+    if (state && state.detach) state.detach();
     state = window.__jkSwitch = {id:task.id, clicked:false, tab:false, reset:false};
   }
   // A live manifest can extend beyond downloaded frames. Never cross a hole
@@ -184,11 +205,19 @@
         if (state.release) state.release();
         return -2;
       }
-      if (!panel || state.clicked || (ysp && !task.fast)) return -3;
+      if (!panel || (ysp && !task.fast)) return -3;
+      if (state.clicked) {
+        // The initial user/profile update can restore the default Mango row.
+        // Retry once only after a previously selected target was displaced.
+        if (!mango || !state.wasSelected || !selected || state.retried) return -3;
+        state.retried = true;
+        state.reset = false;
+        state.first = -1;
+      }
       // A broken default station should not block the other channels.
       if (mango && (!vid || !selected)) {
         if (!state.listSince) state.listSince = Date.now();
-        if (Date.now() - state.listSince < 900) return -3;
+        if (Date.now() - state.listSince < 200) return -3;
       }
       var rows = panel.querySelectorAll(mango ? '.list a.channel' : '.tv-main-con-r-list-left > div');
       for (var k=0;k<rows.length;k++) {
@@ -203,17 +232,18 @@
       }
       return -3;
     }
+    state.wasSelected = true;
     if (state.clicked && state.previous === vid && !state.reset) return -3;
     if (state.clicked && (state.reset || (vid && state.previous !== vid))) state.previous = null;
     if (state.clicked && state.previous && !vid) return -3;
   }
-  var holder = mango ? screen : document.querySelector(ysp ? '.tv-main-con-l-vid' :
+  var holder = shanxi ? document.getElementById('showplayerbox') :
+    mango ? screen : document.querySelector(ysp ? '.tv-main-con-l-vid' :
      (cctv ? '#player' : '.xgplayer, .prism-player, .video-js, .dplayer, .ckplayer, .jwplayer, .vcp-player, .live-player'));
-  // On CCTV-1 the matching title and pid above confirm a loaded HD page
+  // The matching title and pid above confirm a loaded Yangshipin HD page
   // even when the broadcaster is still building its video element.
-  var waiting = one && ysp ? -7 : -1;
-  if ((ysp || mango || cctv) && !holder) return waiting;
-  if (location.hostname === 'www.sxrtv.com') holder = document.getElementById('showplayerbox');
+  var waiting = (one || sixteen) && ysp ? -7 : -1;
+  if ((ysp || mango || cctv || shanxi) && !holder) return waiting;
   var videoRoot = holder ? (holder.shadowRoot || holder) : document;
   var videos = videoRoot.querySelectorAll('video');
   // Avoid forcing the TV browser to recalculate layout for a single player.
@@ -255,6 +285,27 @@
     v.setAttribute('data-jiankan-video','');
     v.setAttribute('playsinline','');
   }
+  // Record the first natural sample inside the player. A busy TV can take
+  // seconds to get another call from Android, even when frames are moving.
+  if (task.confirm && !task.playing && state.watching !== v) {
+    if (state.detach) state.detach();
+    state.watching = v;
+    state.first = -1;
+    var clearSample = function () { state.first = -1; };
+    var sample = function () {
+      if (state.first < 0 && !v.paused && !v.ended && !v.seeking && v.readyState >= 2 && v.videoWidth)
+        state.first = Math.round(v.currentTime*1000);
+    };
+    var breaks = ['waiting','seeking','pause','emptied','loadstart','ended','error'];
+    var starts = ['loadeddata','canplay','playing'];
+    starts.forEach(function (e) { v.addEventListener(e,sample); });
+    breaks.forEach(function (e) { v.addEventListener(e,clearSample); });
+    state.detach = function () {
+      starts.forEach(function (e) { v.removeEventListener(e,sample); });
+      breaks.forEach(function (e) { v.removeEventListener(e,clearSample); });
+      state.watching = state.detach = null;
+    };
+  }
   // Some station sites initialise a player muted even when the TV allows autoplay.
   if (v.muted) v.muted = false;
   if (v.paused && !v.ended && !v.error && (v.currentSrc || v.src) &&
@@ -268,12 +319,54 @@
     state.live.until = performance.now()+90000;
   }
   if (v.error) return -2;
-  if (v.paused || v.readyState < 2 || !v.videoWidth)
+  if (v.paused || v.ended || v.readyState < 2 || !v.videoWidth ||
+      (!task.playing && (v.seeking || v.readyState < 3))) {
+    state.first = -1;
     // On older televisions loading metadata and decoding can take longer
     // than selecting a station. Never restart after the new media is bound.
     return v.currentSrc || v.src || v.readyState >= 1 ? -5 : waiting;
-  state.ready = true;
+  }
   var current = Math.round(v.currentTime * 1000);
+  if (task.confirm && !task.playing) {
+    if (!(state.first >= 0 && current > state.first)) {
+      state.first = current;
+      return -10;
+    }
+    state.detach();
+  }
+  state.ready = true;
+  if ((ysp || mango || cctv) && state.activeVideo !== v) {
+    state.activeVideo = v;
+    state.suspend = function () {
+      if (state.release) state.release();
+      var left = performance.now(), pos = v.currentTime, live = state.live;
+      function quiet() {
+        v.muted = true;
+        v.pause();
+      }
+      v.addEventListener('play',quiet);
+      quiet();
+      var all = document.querySelectorAll('video');
+      for (var i=0;i<all.length;i++) {
+        if (all[i] !== v) { all[i].muted = true; all[i].pause(); }
+      }
+      state.resume = function () {
+        v.removeEventListener('play',quiet);
+        state.resume = null;
+        // Recover only the time spent away and only on a confirmed live
+        // window. Never seek into an unbuffered region or over a gap.
+        try {
+          var away = (performance.now()-left)/1000;
+          if (!live || live.video !== v || live.moves < 2 || away <= 0 || away > 12 ||
+              v.seeking || v.ended || v.currentTime < pos || v.currentTime >= pos+away) return;
+          var end = Math.min(containingEnd(v.seekable,v.currentTime),containingEnd(v.buffered,v.currentTime));
+          var target = Math.min(pos+away,end-8);
+          if (target > v.currentTime+0.5) v.currentTime = target;
+        } catch (unsupported) {}
+      };
+      return v.paused && v.muted;
+    };
+  }
   if (task.playing && v.readyState >= 3 && !v.seeking) {
     // A broadcaster may restrict seeking. Its normal playback always wins.
     try { if (followLive(v)) return -6; } catch (ignored) {

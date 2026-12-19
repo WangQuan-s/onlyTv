@@ -2,20 +2,30 @@ package cn.jiankan.livetv;
 
 import java.io.*;
 import java.util.*;
+import java.util.regex.Pattern;
 
 final class Channels {
     static final class Station {
+        private static final Pattern DIRECT = Pattern.compile(
+            "https://shangyan-livod-cdn\\.cmsrict\\.com/gitv_live/(G_[A-Z0-9]+(?:-[A-Z0-9]+)*)/\\1\\.m3u8");
         final int no;
         final String name, detail;
         final String[] pages;
+        final String directUrl;
         Station(int no, String[] parts) {
+            if (parts.length < 3) throw new IllegalArgumentException("Channel missing an address");
             this.no = no;
             name = parts[0];
             detail = parts[1];
-            pages = Arrays.copyOfRange(parts, 2, parts.length);
-            if (pages.length == 0) throw new IllegalArgumentException("Channel missing an address");
+            // Keep saved web player indices stable when adding a native stream.
+            String last = parts[parts.length-1];
+            directUrl = DIRECT.matcher(last).matches() ? last : null;
+            pages = Arrays.copyOfRange(parts, 2, directUrl == null ? parts.length : parts.length-1);
+            if (pages.length == 0) throw new IllegalArgumentException("Channel missing a web player");
             for (String url: pages) {
-                if (!url.startsWith("https://")) throw new IllegalArgumentException(url);
+                String lower = url.toLowerCase(Locale.ROOT);
+                if (!url.startsWith("https://") || lower.contains(".m3u8") || lower.contains("cmsrict.com"))
+                    throw new IllegalArgumentException("Invalid web player address for channel "+no);
             }
         }
         String number() { return (no < 10 ? "0" : "") + no; }
