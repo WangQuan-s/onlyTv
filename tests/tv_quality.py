@@ -1,5 +1,6 @@
 """Check automatic CCTV-1 selection and normal D-pad behaviour in the disposable TV."""
 from pathlib import Path
+from tv_startup import RELEASE
 import io, subprocess, time, sys
 from PIL import Image
 from tv_badge import channel, is_gold
@@ -40,7 +41,7 @@ if '--upgrade' in sys.argv:
     install(root/sys.argv[sys.argv.index('--upgrade')+1])
     start()
     wait('before')
-install(root/'onlyTv-1.15.apk')
+install(root/f'onlyTv-{RELEASE}.apk')
 start()
 time.sleep(1)
 shot('loading')

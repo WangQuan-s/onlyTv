@@ -26,7 +26,7 @@ import androidx.media3.exoplayer.source.MediaSource;
 final class DirectPlayer {
     interface Listener {
         void onPlaying();
-        void onFailed(boolean transientFailure);
+        void onFailed(boolean transientFailure, boolean connection);
     }
 
     private static final long START_MS = 4400;
@@ -35,6 +35,7 @@ final class DirectPlayer {
     private final FrameLayout layer;
     private final Listener listener;
     private Session current;
+    private int failureStatus;
 
     DirectPlayer(FrameLayout layer, Listener listener) {
         this.layer = layer;
@@ -43,6 +44,7 @@ final class DirectPlayer {
 
     void start(Channels.Station station, OpeningPlaylist opening, boolean restoring) {
         stop();
+        failureStatus = 0;
         Session session = new Session();
         current = session;
         try {
@@ -53,6 +55,7 @@ final class DirectPlayer {
     }
 
     boolean hasPicture() { return current != null && current.playing; }
+    int failureStatus() { return failureStatus; }
 
     boolean keepPicture(long offlineMs) {
         if (!hasPicture()) return false;
@@ -113,6 +116,7 @@ final class DirectPlayer {
                     .setTargetOffsetMs(18100).setMinPlaybackSpeed(.985f)
                     .setMaxPlaybackSpeed(1.03f).build()).build();
             HlsMediaSource.Factory streams = new HlsMediaSource.Factory(playlist);
+            streams.setLoadErrorHandlingPolicy(playlist);
             streams.setPlaylistParserFactory(new FirstRefresh(playlist,speed));
             MediaSource source = streams.createMediaSource(item);
             player.setMediaSource(new LiveWindowSource(source,speed));
@@ -127,7 +131,9 @@ final class DirectPlayer {
             for (Throwable cause=error.getCause();cause!=null;cause=cause.getCause()) {
                 if (cause instanceof HttpDataSource.InvalidResponseCodeException) {
                     int status = ((HttpDataSource.InvalidResponseCodeException)cause).responseCode;
-                    fail(status==408 || status==500 || status==502 || status==503 || status==504);
+                    if (current == this) failureStatus = status;
+                    boolean temporary = status==408 || status==500 || status==502 || status==503 || status==504;
+                    fail(temporary,temporary);
                     return;
                 }
                 if (cause instanceof HlsPlaylistTracker.PlaylistStuckException ||
@@ -136,9 +142,9 @@ final class DirectPlayer {
                     return;
                 }
             }
-            fail(code == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
-                code == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
-                code == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW);
+            boolean connection = code == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
+                code == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT;
+            fail(connection || code == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW,connection);
         }
         @Override public void onPlaybackStateChanged(int state) {
             if (state == Player.STATE_ENDED) fail();
@@ -252,21 +258,24 @@ final class DirectPlayer {
                 if (last != motion) { checkProgress(); return; }
                 if (Log.isLoggable("OnlyTvTiming",Log.DEBUG))
                     Log.d("OnlyTvTiming",playing ? "native stalled" : "native startup timeout");
-                finishFailure(playing);
+                // A late decoder alone does not prove a service outage.
+                finishFailure(playing,false);
             });
         }
 
         private void fail() { fail(false); }
 
-        private void fail(boolean temporary) {
+        private void fail(boolean temporary) { fail(temporary,false); }
+
+        private void fail(boolean temporary, boolean connection) {
             ui.post(() -> {
-                if (current == this) finishFailure(temporary);
+                if (current == this) finishFailure(temporary,connection);
             });
         }
 
-        private void finishFailure(boolean temporary) {
+        private void finishFailure(boolean temporary, boolean connection) {
             stop();
-            listener.onFailed(temporary && playing);
+            listener.onFailed(temporary && playing,connection);
         }
 
         void close() {

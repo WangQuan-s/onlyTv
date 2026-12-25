@@ -46,10 +46,16 @@ print('Menu, both categories, focus, back, playback OK',flush=True)
 remote('DPAD_DOWN')
 grab('next')
 remote('DPAD_UP')
-grab('previous')
-# First leave any temporary Back-to-previous banner via the channel menu.
+deadline = time.monotonic()+45
+while channel(grab('previous')) != 'other':
+    if time.monotonic() >= deadline:
+        raise AssertionError('No picture confirmed after stepping back')
+    time.sleep(.35)
+# Closing the guide preserves Undo. Wait out its original deadline.
+undo_end = time.monotonic()+8.2
 remote('DPAD_CENTER')
 remote('BACK')
+time.sleep(max(0,undo_end-time.monotonic()))
 remote('BACK')
 grab('confirm-exit')
 remote('BACK')

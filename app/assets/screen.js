@@ -288,7 +288,10 @@
     var media = v.currentSrc || v.src || '';
     var stamp = isFinite(v.currentTime) ? Math.round(v.currentTime*1000) : -1;
     if (priorEnd && priorEnd.video === v && priorEnd.media === media &&
-        priorEnd.reason === reason && priorEnd.stamp === stamp) return -12;
+        priorEnd.reason === reason && priorEnd.stamp === stamp) {
+      // Only a confirmed MEDIA_ERR_NETWORK qualifies for delayed recovery.
+      return reason === 'error-2' ? -13 : -12;
+    }
     var check = state.pendingEnd = {video:v,media:media,reason:reason,stamp:stamp};
     var resets = ['playing','emptied','loadstart','seeking'];
     check.clear = function () {

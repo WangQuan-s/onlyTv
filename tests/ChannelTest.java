@@ -85,6 +85,31 @@ public class ChannelTest {
         c.select(c.count()-1);
         check(c.stepped(1)==0,"Last local station wraps to first central station");
     }
+    private static void remoteNavigation() throws Exception {
+        Channels lineup = open(14);
+        ChannelMenu menu = new ChannelMenu(lineup,"14,1,2",14);
+        menu.open(false);
+        menu.move(1);
+        check(lineup.at(menu.focus()).no==17,"CH+ skips the retired channel");
+        menu.move(-1);
+        check(lineup.at(menu.focus()).no==15,"CH- returns to the preceding channel");
+        menu.show(1);
+        menu.page(1);
+        check(lineup.at(menu.focus()).no==25,"Page Down advances six rows in a long list");
+        menu.page(-1);
+        check(lineup.at(menu.focus()).no==19,"Page Up reverses Page Down");
+        menu.show(2);
+        menu.page(-1);
+        check(lineup.at(menu.focus()).no==54,"Page Up wraps on a six-row list");
+        menu.page(1);
+        check(lineup.at(menu.focus()).no==49,"Page Down wraps on a six-row list");
+        menu.open(true);
+        menu.page(1);
+        check(menu.focus()==menu.item(2),"Page Down moves one row in three recents");
+        menu.page(-1);
+        check(menu.focus()==menu.item(1),"Page Up moves back in recents");
+        check(lineup.current==14 && menu.last()==14,"Remote browsing leaves playback and history alone");
+    }
     private static void recentChannels() throws Exception {
         Channels lineup = open(0);
         ChannelMenu menu = new ChannelMenu(lineup,"",-1);
@@ -102,7 +127,14 @@ public class ChannelTest {
         lineup.select(19);
         String saved = menu.remember(19);
         check(saved.equals("20,0") && menu.returnTo()==-1,"Success changes return station");
-        check(menu.slowReturn()==-1,"A good native station has no extra Back action");
+        check(menu.slowReturn()==0,"A slow restore can return from a native channel's web fallback");
+        Channels two = open(1);
+        ChannelMenu slow = new ChannelMenu(two,"1,20,0",1);
+        check(slow.returnTo()==-1 && two.at(slow.slowReturn()).no==21,
+                "Slow restore of 02 offers 21, not 02 itself");
+        check(slow.last()==two.current,"The escape route never changes history");
+        check(new ChannelMenu(open(0),"0",0).slowReturn()==-1,"Never offer a loop back to 01");
+        check(new ChannelMenu(open(0),"0,48",0).slowReturn()==47,"01 can return to a watched web channel");
         lineup.select(41);
         ChannelMenu restored = new ChannelMenu(lineup,"42,15,48,20,0",42);
         check(restored.returnTo()==-1 && restored.slowReturn()==19,"Offer the most recent native channel");
@@ -159,6 +191,7 @@ public class ChannelTest {
     }
     public static void main(String[] args) throws Exception {
         removedChannel();
+        remoteNavigation();
         recentChannels();
         for (int size=-1;size<=6;size++) testLocalGroup(size);
         Channels c=open(-1);

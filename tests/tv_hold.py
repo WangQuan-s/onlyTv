@@ -1,6 +1,6 @@
 """Verify holding CCTV-1 while tuning Hunan Movie. Start with 01 saved.
 
-Run python tests/tv_hold.py NEW_LABEL on the isolated TV with release 1.15.
+Run python tests/tv_hold.py NEW_LABEL on the isolated TV with release from the current manifest.
 Inspect holding01.png to confirm the programme remains visible while waiting.
 """
 import re
@@ -11,7 +11,7 @@ from decimal import Decimal
 
 from tv_badge import is_gold
 from tv_slow_return import require
-from tv_startup import ADB
+from tv_startup import ADB, require_version
 from tv_timing import EVENT, PACKAGE, PROP, ROOT, TAG, adb, capture, screenshots, timed_shell, wait_shown
 
 
@@ -20,7 +20,7 @@ def run(label):
     require(adb('shell', 'getprop', 'ro.kernel.qemu').strip() == b'1', 'Expected emulator')
     require(b'LiveTv33' in adb('emu', 'avd', 'name').splitlines(), 'Expected LiveTv33')
     pkg = adb('shell', 'dumpsys', 'package', PACKAGE)
-    require(re.search(rb'\bversionName=1\.15\s', pkg), 'Install release 1.15 first')
+    require_version(pkg)
     dest = ROOT / 'build' / 'quality' / label
     dest.mkdir(parents=True, exist_ok=False)
     old = adb('shell', 'getprop', PROP).strip().decode()
@@ -63,7 +63,17 @@ def run(label):
             times.append(Decimal(hits[0].split()[0].decode()))
         require(times[1] >= times[0], 'Invalid hold event ordering')
         note(marker.decode(), 'held_s', times[1]-times[0])
-        return [int(m[2]) for line in lines if (m := EVENT.search(line))]
+        events = [m for line in lines if (m := EVENT.search(line))]
+        if marker == b'hold end 49':
+            end = re.search(rb'hold end 49 atMs (\d+)', hits[0])
+            preheat = [m[1] for line in lines if (m := re.search(rb'mango preheat 49 (hit|miss)',line))]
+            require(end and events and preheat, 'Missing handoff, preheat or shown event')
+            # Both timestamps use elapsedRealtime. This gap ends at the
+            # app's frame confirmation, not at the later screenshot.
+            gap = int(events[0][1]) - int(end[1])
+            require(gap >= 0, 'Picture before handoff')
+            note('preheat', preheat[0].decode(), 'handoff_to_shown_s', gap / 1000)
+        return [int(m[2]) for m in events]
 
     try:
         adb('shell', 'setprop', PROP, 'D')

@@ -32,13 +32,14 @@ final class ChannelMenu {
         return -1;
     }
 
-    // On a slow restore there is no pending switch to cancel. Offer the
-    // most recently watched native station, without changing the history.
+    // A station with a native URL can itself be stuck on a backup page.
+    // Never offer the current station as its own escape route.
     int slowReturn() {
-        if (last() != channels.current || channels.at(channels.current).directUrl != null)
-            return returnTo();
-        for (int index : history) if (channels.at(index).directUrl != null) return index;
-        return channels.at(0).directUrl != null ? 0 : -1;
+        if (returnTo() >= 0) return returnTo();
+        for (int index : history)
+            if (index != channels.current && channels.at(index).directUrl != null) return index;
+        if (channels.current != 0 && channels.at(0).directUrl != null) return 0;
+        return previous();
     }
 
     // Called only after a real picture. Neither browsing nor failed tunes count.
@@ -76,6 +77,10 @@ final class ChannelMenu {
     void move(int delta) {
         if (recentRow >= 0) recentRow = Channels.wrap(recentRow+delta,snapshot.size());
         else channels.browse(delta);
+    }
+    void page(int direction) {
+        // A whole page can wrap back to the same item in a short list.
+        move(direction * (size() > ROWS ? ROWS : 1));
     }
     int focus() { return recentRow >= 0 ? snapshot.get(recentRow) : channels.cursor; }
     int size() { return recentRow >= 0 ? snapshot.size() : channels.limit()-channels.first(); }

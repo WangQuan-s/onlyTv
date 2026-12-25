@@ -2,6 +2,7 @@
 Requires Pillow, .tools/platform-tools and the app already in foreground. No access to physical devices.
 The gold channel badge appears only after the video clock has advanced."""
 from pathlib import Path
+from tv_startup import RELEASE
 import io, sys, subprocess as sp, time, hashlib
 from PIL import Image
 from tv_badge import channel
@@ -11,7 +12,7 @@ root = Path(__file__).resolve().parents[1]
 adb = [str(root/'.tools/platform-tools/adb.exe'),'-P','5049','-s','emulator-5578']
 assert sp.check_output(adb+['shell','getprop','ro.kernel.qemu']).strip()==b'1'
 assert 'cn.jiankan.livetv' in sp.check_output(adb+['shell','dumpsys','window','windows']).decode(errors='ignore')
-out = root/'build'/'smoke'/hashlib.sha256((root/'onlyTv-1.15.apk').read_bytes()).hexdigest()[:10]
+out = root/'build'/'smoke'/hashlib.sha256((root/f'onlyTv-{RELEASE}.apk').read_bytes()).hexdigest()[:10]
 out.mkdir(parents=True,exist_ok=True)
 rows=dict(station_rows())
 def screenshot():

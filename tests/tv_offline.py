@@ -1,4 +1,4 @@
-"""Exercise simulated connectivity and a transient I/O error in 1.15-test only.
+"""Exercise simulated connectivity and a transient I/O error in the network-test APK only.
 
 Run python tests/tv_offline.py run110 with CCTV-1 saved. This simulates the
 signal seen by the app. The emulator must remain online for real playback.
@@ -10,7 +10,7 @@ import re
 import shlex
 import time
 
-from tv_startup import ADB
+from tv_startup import ADB, RELEASE, require_version
 from tv_timing import EVENT, PACKAGE, PROP, ROOT, TAG, adb, capture, screenshots, timed_shell, wait_shown
 
 LAUNCH = f'am start -W -n {PACKAGE}/.TvActivity'
@@ -29,8 +29,7 @@ def check_device():
         require(adb('shell', 'getprop', prop).strip() == value, f'Unexpected {prop}')
     require(b'LiveTv33' in adb('emu', 'avd', 'name').splitlines(), 'Unexpected AVD')
     pkg = adb('shell', 'dumpsys', 'package', PACKAGE)
-    version = re.search(rb'\bversionName=(\S+)', pkg)
-    require(version and version[1] == b'1.15-test', 'Only the 1.15-test APK may be used')
+    require_version(pkg, '-test')
 
 
 def key(name):
@@ -130,7 +129,7 @@ def run(dest, log):
         note('Single simulated I/O error recovered on CCTV-2 without web fallback')
 
     try:
-        note('onlyTv 1.15-test, simulated connectivity and I/O error, real media playback')
+        note(f'onlyTv {RELEASE}-test, simulated connectivity and I/O error, real media playback')
         adb('shell', 'setprop', PROP, 'D')
         adb('shell', 'am', 'force-stop', PACKAGE)
         adb('shell', 'setprop', DROP, 'I')

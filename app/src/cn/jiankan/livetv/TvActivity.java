@@ -22,12 +22,21 @@ public final class TvActivity extends Activity implements LivePlayer.Listener {
         opening = null;
     }
     private void prepareOpening(Channels.Station selected) {
+        if (player != null && selected.directUrl != null && player.preferWarm(selected,preferredPage(selected))) {
+            cancelOpening();
+            return;
+        }
         if (opening != null && opening.matches(selected.directUrl)) return;
         cancelOpening();
         if (selected.directUrl != null && !NetworkState.offline(this))
             opening = new OpeningPlaylist(selected.directUrl);
     }
     private static final int HOLD_OK_MS = 800;
+    private static final int DIGIT_WAIT_MS = 3500;
+    private static final int TUNE_LIMIT_MS = 20000;
+    private static final int RETRY_DELAY_MS = 4500;
+    private static final int MIN_RETRY_MS = 5000;
+    private static final int FULL_BADGE_MS = 3000, UNDO_MS = 8000;
     private static final int EXIT_MS = 4000;
     private int confirmKey;
     private boolean returning;
@@ -37,7 +46,19 @@ public final class TvActivity extends Activity implements LivePlayer.Listener {
     private static final String RETRY_HD_KEY = "retryHdAfter";
     private boolean active;
     private int heldKey;
+    private int heldOrigin;
+    // During loading, repeats change the selected row before key-up.
+    // An interrupted gesture must not commit the last unconfirmed row.
+    private void cancelHeldSelection() {
+        if (heldKey == 0) return;
+        heldKey = 0;
+        ui.removeCallbacks(start);
+        if (active) tune(heldOrigin,0);
+        else channels.select(heldOrigin); // onResume starts playback.
+    }
     private int previewKey, pending = -1;
+    private long previewAt, lastStepAt = -1;
+    private boolean queuedStep;
     private final Runnable commit = this::commitPreview;
     private final Runnable reveal = this::showPreview;
 
@@ -54,6 +75,8 @@ public final class TvActivity extends Activity implements LivePlayer.Listener {
     private void stopPreview() {
         ui.removeCallbacks(reveal);
         ui.removeCallbacks(commit);
+        // The missing-key-up deadline also ends this key's repeat stream.
+        if (repeatKey == previewKey) repeatKey = 0;
         previewKey = 0;
         pending = guide.preview = -1;
         guide.invalidate();
@@ -73,16 +96,29 @@ public final class TvActivity extends Activity implements LivePlayer.Listener {
         int choice = pending;
         stopPreview();  // Keep the selected manifest for tune().
         previewLog("commit "+channels.at(choice).no);
-        tune(choice,0);
+        stepTo(choice,0,previewAt);
+    }
+    // Keep a single tap/swipe immediate. Only combine subsequent taps while
+    // a tune is unfinished. Base the quiet period on the viewer's cadence,
+    // allowing a little jitter without penalising fast remotes.
+    private void stepTo(int choice, int delay, long when) {
+        long gap = when-lastStepAt;
+        if (guide.mode == Guide.LOADING && lastStepAt >= 0 && gap >= 0 && gap <= 320) {
+            delay = TapCadence.delay(gap,queuedStep);
+            previewLog("coalesce "+channels.at(choice).no+" delay "+delay);
+        }
+        tune(choice,delay);
+        if (guide.mode == Guide.LOADING) lastStepAt = when;
     }
     // While a key is held the decoder stays on the programme being watched.
     // Delay only the label for a single tap so it doesn't flash before loading.
-    private void stepPreview(int key, int direction, boolean repeating) {
+    private void stepPreview(int key, int direction, boolean repeating, long when) {
         int from = pending < 0 ? channels.current : pending;
         pending = Channels.wrap(from+direction,channels.count());
         previewKey = key;
+        previewAt = repeating ? -1 : when;
         previewLog("preview "+channels.at(pending).no);
-        if (repeating || pending == channels.current) cancelOpening();
+        if (repeating || from != channels.current || pending == channels.current) cancelOpening();
         else prepareOpening(channels.at(pending));
         if (guide.preview >= 0) showPreview();
         else if (from == channels.current) {
@@ -93,8 +129,10 @@ public final class TvActivity extends Activity implements LivePlayer.Listener {
         ui.postDelayed(commit,1300); // Remotes sometimes lose key-up.
     }
     private int repeatKey;
-    private long repeatAfter;
+    private long repeatDownAt, repeatAfter;
     private boolean retryUsed;
+    private final NetworkRecovery recovery = new NetworkRecovery();
+    private static final int WEB_HANDOVER_MS = 1500;
     private long offlineSince = -1;
     private final Handler network = new Handler(Looper.getMainLooper());
     private final Runnable networkCheck = new Runnable() {
@@ -103,14 +141,17 @@ public final class TvActivity extends Activity implements LivePlayer.Listener {
             boolean offline = NetworkState.offline(TvActivity.this);
             // Wi-Fi handovers can briefly report no active network. Keep
             // decoded video and the existing buffer during that interval.
-            if (offline && guide.mode == Guide.PLAYING && player.hasNativePicture()) {
+            if (offline && guide.mode == Guide.PLAYING) {
                 long now = SystemClock.elapsedRealtime();
                 if (offlineSince < 0) {
                     offlineSince = now;
                     if (android.util.Log.isLoggable("OnlyTvTiming",android.util.Log.DEBUG))
                         android.util.Log.d("OnlyTvTiming","signal grace");
                 }
-                if (player.keepPicture(now-offlineSince)) {
+                // WebView exposes no reliable buffer size. Confirm a loss
+                // across several polls before discarding the entire page.
+                long elapsed = now-offlineSince;
+                if (player.hasNativePicture() ? player.keepPicture(elapsed) : elapsed < WEB_HANDOVER_MS) {
                     network.postDelayed(this,250);
                     return;
                 }
@@ -127,11 +168,43 @@ public final class TvActivity extends Activity implements LivePlayer.Listener {
             network.postDelayed(this,offline ? 800 : 1000);
         }
     };
-    private final Runnable hide = () -> { guide.clearBadge(); guide.notice = ""; guide.invalidate(); };
+    // Temporary notices and Undo must never reset one another's clock.
+    private final Runnable hide = () -> { guide.notice = ""; guide.invalidate(); };
+    private final Runnable expireBadge = () -> { guide.clearBadge(); guide.invalidate(); };
+    private final Runnable shrink = () -> {
+        if (guide.badge && guide.undo >= 0) {
+            guide.compact = true;
+            guide.invalidate();
+        }
+    };
     private final Runnable longConfirm = this::openPad;
     private final Runnable closeList = () -> { player.browse(null); guide.menu = false; guide.invalidate(); };
     private final Runnable numberDone = this::chooseNumber;
     private final Runnable start = this::startCurrent;
+    private final Runnable reconnect = () -> {
+        if (!active || guide.mode != Guide.ERROR || !guide.retrying) return;
+        // This new attempt has its own deadline and no extra early retry.
+        // Leave the menu cursor alone if the viewer is browsing.
+        retryUsed = true;
+        beginWait();
+        startCurrent();
+    };
+    // One deadline spans initial playback, web fallbacks and an early retry.
+    // Only a new choice, network recovery or a new interruption starts a fresh clock.
+    private final Runnable timeout = () -> {
+        if (!active || guide.mode != Guide.LOADING) return;
+        ui.removeCallbacks(start);
+        cancelOpening();
+        player.stop();
+        retryUsed = true;
+        onFailure(false);
+    };
+    private void beginWait() {
+        recovery.interrupted(SystemClock.elapsedRealtime());
+        guide.connecting(false);
+        ui.removeCallbacks(timeout);
+        ui.postDelayed(timeout,TUNE_LIMIT_MS);
+    }
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -162,8 +235,11 @@ public final class TvActivity extends Activity implements LivePlayer.Listener {
         super.onWindowFocusChanged(hasFocus);
         if (!hasFocus) {
             repeatKey = 0;
+            lastStepAt = -1;
+            cancelHeldSelection();
             cancelPreview();
             cancelConfirm();
+            cancelNumber();
         }
         if (hasFocus) getWindow().getDecorView().setSystemUiVisibility(
             View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_FULLSCREEN |
@@ -179,6 +255,10 @@ public final class TvActivity extends Activity implements LivePlayer.Listener {
     }
     @Override protected void onPause() {
         active = false;
+        repeatKey = 0;
+        cancelHeldSelection();
+        recovery.reset();
+        player.resetFallback();
         cancelPreview();
         cancelOpening();
         cancelConfirm();
@@ -198,8 +278,15 @@ public final class TvActivity extends Activity implements LivePlayer.Listener {
     private void tune(int position, int delay) {
         tune(position,delay,false);
     }
+    private int preferredPage(Channels.Station selected) {
+        return selected.preferredPage(prefs.getInt("page"+selected.savedId(),0),
+            selected.no == 1 && coolingDown() && !player.hasWarmHd(selected));
+    }
     private void tune(int position, int delay, boolean undo) {
+        recovery.reset();
         cancelPreview();
+        lastStepAt = -1;
+        queuedStep = delay > 0;
         ui.removeCallbacksAndMessages(null);
         confirmKey = 0;
         returning = undo;
@@ -212,36 +299,46 @@ public final class TvActivity extends Activity implements LivePlayer.Listener {
         channels.select(position);
         offlineSince = -1;
         Channels.Station selected = channels.at(position);
-        // A held direction only loads the final choice on release.
+        if (guide.mode == Guide.ERROR || guide.mode == Guide.NO_ENGINE) player.resetFallback();
+        // Skip speculative GETs while holding a key or coalescing taps.
         if (delay > 75) cancelOpening();
         else prepareOpening(selected);
         player.prepare(selected);
         // Reuse an already playing Yangshipin page instead of doing another
         // cold start just because a previous cold load needed the backup.
-        source = selected.preferredPage(prefs.getInt("page"+selected.savedId(),0),
-            selected.no == 1 && coolingDown() && !player.hasWarmHd(selected));
-        guide.connecting();
+        source = preferredPage(selected);
+        beginWait();
         guide.showPrevious = player.holding();
         if (delay == 0) startCurrent();
         else ui.postDelayed(start,delay);
     }
     private void startCurrent() {
         if (!active) return;
+        queuedStep = false;
         ui.removeCallbacks(start);
+        if (repeatKey == heldKey) repeatKey = 0;
         heldKey = 0;
         if (NetworkState.offline(this)) {
             goOffline();
             return;
         }
-        if (guide.mode != Guide.LOADING) guide.connecting();
+        if (guide.mode == Guide.ERROR && guide.retrying) guide.connecting(true);
+        else if (guide.mode != Guide.LOADING) beginWait();
         OpeningPlaylist request = opening;
         opening = null;
+        previewLog("tune "+channels.at(channels.current).no);
         player.tune(channels.at(channels.current),source,request);
     }
     private void goOffline() {
+        recovery.interrupted(SystemClock.elapsedRealtime());
+        ui.removeCallbacks(reconnect);
+        lastStepAt = -1;
+        queuedStep = false;
+        player.resetFallback();
         cancelPreview();
         cancelOpening();
         ui.removeCallbacks(start);
+        ui.removeCallbacks(timeout);
         heldKey = 0;
         player.browse(null);
         player.stop();
@@ -258,14 +355,15 @@ public final class TvActivity extends Activity implements LivePlayer.Listener {
         return remaining > 0 && remaining <= RETRY_HD_MS;
     }
     @Override public void onRestoring() {
+        lastStepAt = -1;
         cancelPreview();
-        guide.connecting();
+        if (guide.mode != Guide.LOADING) beginWait();
         guide.restoring = true;
     }
     @Override public void onLoading(int page, boolean backup) {
         cancelPreview();
         guide.showPrevious = guide.restoring = false;
-        if (guide.mode != Guide.LOADING) guide.connecting();
+        if (guide.mode != Guide.LOADING) beginWait();
         guide.alternate = backup;
         source = page;
         guide.mode = Guide.LOADING;
@@ -273,6 +371,13 @@ public final class TvActivity extends Activity implements LivePlayer.Listener {
     }
     @Override public void onPlaying(int page) {
         if (!active) return;
+        recovery.shown(SystemClock.elapsedRealtime());
+        ui.removeCallbacks(reconnect);
+        lastStepAt = -1;
+        ui.removeCallbacks(timeout);
+        ui.removeCallbacks(shrink);
+        ui.removeCallbacks(expireBadge);
+        retryUsed = false;
         guide.showPrevious = guide.restoring = false;
         guide.mode = Guide.PLAYING;
         SharedPreferences.Editor edit = prefs.edit();
@@ -288,11 +393,15 @@ public final class TvActivity extends Activity implements LivePlayer.Listener {
         returning = false;
         edit.putInt("last",selected.savedId()).putString("recent",menu.remember(channels.current)).apply();
         guide.clearBadge();
-        if (!guide.menu && !pad.active() && guide.notice.isEmpty() && guide.numbers.isEmpty()) {
+        boolean visible = !guide.menu && !pad.active() && guide.notice.isEmpty();
+        if (previous >= 0 || visible) {
+            // A digit can be pending when the first picture arrives. Keep
+            // the original undo interval even while the badge is hidden.
             guide.badge = true;
             guide.undo = previous;
-            hideLater(previous >= 0 ? 8000 : 5000);
-            guide.announceForAccessibility(guide.stationHint());
+            if (previous >= 0) ui.postDelayed(shrink,FULL_BADGE_MS);
+            ui.postDelayed(expireBadge,previous >= 0 ? UNDO_MS : FULL_BADGE_MS);
+            if (visible && guide.numbers.isEmpty()) guide.announceForAccessibility(guide.stationHint());
         }
         guide.invalidate();
         if (android.util.Log.isLoggable("OnlyTvTiming",android.util.Log.DEBUG)) {
@@ -308,18 +417,32 @@ public final class TvActivity extends Activity implements LivePlayer.Listener {
         }
     }
     @Override public void onFailure(boolean missing) {
+        lastStepAt = -1;
         cancelPreview();
         if (!active) return;
         if (NetworkState.offline(this)) {
             goOffline();
             return;
         }
+        // A second interruption can exhaust a web player's reconnect allowance
+        // and reach us directly, without an intervening onLoading callback.
+        if (guide.mode == Guide.PLAYING) beginWait();
         guide.showPrevious = guide.restoring = false;
         guide.mode = missing ? Guide.NO_ENGINE : Guide.ERROR;
-        guide.retrying = !missing && !retryUsed;
+        boolean canRetry = !missing && !player.automaticRetryBlocked();
+        guide.retrying = canRetry && !retryUsed &&
+            guide.waitingMs() + RETRY_DELAY_MS + MIN_RETRY_MS <= TUNE_LIMIT_MS;
         if (guide.retrying) {
             retryUsed = true;
-            ui.postDelayed(start,4500);
+            ui.postDelayed(start,RETRY_DELAY_MS);
+        } else {
+            ui.removeCallbacks(timeout);
+            int delay = recovery.nextDelay(canRetry && player.connectionLost());
+            if (delay > 0) {
+                guide.retrying = true;
+                previewLog("network reconnect in " + delay);
+                ui.postDelayed(reconnect,delay);
+            }
         }
         guide.clearBadge();
         guide.invalidate();
@@ -329,7 +452,7 @@ public final class TvActivity extends Activity implements LivePlayer.Listener {
         ui.postDelayed(hide, ms);
     }
     private void notice(String value) {
-        guide.clearBadge();
+        if (guide.undo < 0 || Guide.EXIT.equals(value)) guide.clearBadge();
         guide.notice = value;
         guide.invalidate();
         hideLater(Guide.EXIT.equals(value) ? EXIT_MS : 2200);
@@ -347,10 +470,16 @@ public final class TvActivity extends Activity implements LivePlayer.Listener {
         ui.removeCallbacks(hide);
         ui.removeCallbacks(numberDone);
         guide.notice = guide.numbers = "";
-        guide.clearBadge();
+        if (guide.undo < 0) guide.clearBadge();
         guide.menu = true;
         menu.open(recent);
         listTimer();
+    }
+    private void cancelNumber() {
+        if (guide == null || guide.numbers.isEmpty()) return;
+        ui.removeCallbacks(numberDone);
+        guide.numbers = "";
+        guide.invalidate();
     }
     private void chooseNumber() {
         ui.removeCallbacks(numberDone);
@@ -359,13 +488,16 @@ public final class TvActivity extends Activity implements LivePlayer.Listener {
         guide.numbers = "";
         int target = channels.indexOfNumber(n);
         if (target < 0) notice(channels.invalidNumber(n));
-        else tune(target,0);
+        else confirm(target); // Re-entering the same channel must not restart its loading clock.
     }
     private void confirm(int channel) {
         ui.removeCallbacks(closeList);
-        if (channel == channels.current && (guide.mode == Guide.PLAYING || guide.mode == Guide.LOADING))
+        if (channel == channels.current && (guide.mode == Guide.PLAYING || guide.mode == Guide.LOADING)) {
             closeList.run();
-        else tune(channel,0);
+            // An explicit choice may release a queued tap but must never
+            // restart a request that is already in progress.
+            if (queuedStep) startCurrent();
+        } else tune(channel,0);
     }
     private void cancelConfirm() {
         confirmKey = 0;
@@ -379,7 +511,7 @@ public final class TvActivity extends Activity implements LivePlayer.Listener {
         ui.removeCallbacks(hide);
         player.browse(null);
         guide.menu = false;
-        guide.clearBadge();
+        if (guide.undo < 0) guide.clearBadge();
         guide.numbers = guide.notice = "";
         pad.open();
         guide.invalidate();
@@ -405,18 +537,22 @@ public final class TvActivity extends Activity implements LivePlayer.Listener {
         }
     }
     @Override public void onBackPressed() {
+        lastStepAt = -1;
         cancelConfirm();
         if (pending >= 0) {
             cancelPreview();
         } else if (pad.active()) {
             closePad();
         } else if (!guide.numbers.isEmpty()) {
-            guide.numbers = "";
-            ui.removeCallbacks(numberDone);
-            guide.invalidate();
+            cancelNumber();
         } else if (guide.menu) {
             ui.removeCallbacks(closeList);
             closeList.run();
+        } else if (!guide.notice.isEmpty() && !Guide.EXIT.equals(guide.notice)) {
+            // The first Back dismisses a visible input error, never a hidden action.
+            ui.removeCallbacks(hide);
+            guide.notice = "";
+            guide.invalidate();
         } else if (guide.mode == Guide.PLAYING && guide.badge && guide.undo >= 0) {
             tune(guide.undo,0,true);
         } else if (guide.mode != Guide.PLAYING && guide.backChannel() >= 0) {
@@ -435,8 +571,9 @@ public final class TvActivity extends Activity implements LivePlayer.Listener {
             key==KeyEvent.KEYCODE_NUMPAD_ENTER || key==KeyEvent.KEYCODE_BUTTON_A;
         boolean up = key==KeyEvent.KEYCODE_DPAD_UP, down = key==KeyEvent.KEYCODE_DPAD_DOWN;
         boolean left = key==KeyEvent.KEYCODE_DPAD_LEFT, right = key==KeyEvent.KEYCODE_DPAD_RIGHT;
-        boolean prev = key==KeyEvent.KEYCODE_PAGE_UP || key==KeyEvent.KEYCODE_CHANNEL_UP;
-        boolean next = key==KeyEvent.KEYCODE_PAGE_DOWN || key==KeyEvent.KEYCODE_CHANNEL_DOWN;
+        boolean pageUp = key==KeyEvent.KEYCODE_PAGE_UP, pageDown = key==KeyEvent.KEYCODE_PAGE_DOWN;
+        boolean prev = pageUp || key==KeyEvent.KEYCODE_CHANNEL_UP;
+        boolean next = pageDown || key==KeyEvent.KEYCODE_CHANNEL_DOWN;
         boolean back = key==KeyEvent.KEYCODE_BACK || key==KeyEvent.KEYCODE_ESCAPE;
         boolean more = key==KeyEvent.KEYCODE_MENU || key==KeyEvent.KEYCODE_GUIDE;
         if (!ok&&!up&&!down&&!left&&!right&&!prev&&!next&&!back&&!more&&digit<0)
@@ -454,9 +591,14 @@ public final class TvActivity extends Activity implements LivePlayer.Listener {
             }
             return true;
         }
+        // A delayed release or repeat can arrive after the same key has
+        // already started a new gesture. Leave the new selection untouched.
+        if (key==repeatKey && (event.getAction()==KeyEvent.ACTION_UP || event.getRepeatCount()>0)
+                && event.getDownTime()<repeatDownAt) return true;
         if (event.getAction()==KeyEvent.ACTION_UP && key==repeatKey) repeatKey = 0;
         if (event.getAction()==KeyEvent.ACTION_UP && key==previewKey && pending>=0) {
             if (event.isCanceled()) cancelPreview();
+            else if (previewAt < 0) commitPreview(); // An accepted repeat ended a hold.
             else {
                 previewKey = 0;
                 ui.removeCallbacks(commit);
@@ -466,7 +608,8 @@ public final class TvActivity extends Activity implements LivePlayer.Listener {
             return true;
         }
         if (event.getAction()==KeyEvent.ACTION_UP && key==heldKey) {
-            startCurrent();
+            if (event.isCanceled()) cancelHeldSelection();
+            else startCurrent();
             return true;
         }
         if (event.getAction()!=KeyEvent.ACTION_DOWN) return true;
@@ -477,11 +620,15 @@ public final class TvActivity extends Activity implements LivePlayer.Listener {
             repeatAfter = event.getEventTime() + (guide.menu ? 240 : 330);
         } else {
             repeatKey = !pad.active() && (up||down||prev||next) ? key : 0;
+            repeatDownAt = event.getDownTime();
             repeatAfter = event.getEventTime()+550;
         }
         if (!ok) cancelConfirm();
         if (back) { onBackPressed(); return true; }
-        if (!up && !down && !prev && !next) cancelPreview();
+        if (!up && !down && !prev && !next) {
+            lastStepAt = -1;
+            cancelPreview();
+        }
         backTime = 0;
         guide.notice = "";
         if (pad.active()) {
@@ -497,11 +644,10 @@ public final class TvActivity extends Activity implements LivePlayer.Listener {
         if (digit>=0) {
             player.browse(null);
             guide.menu = false;
-            guide.clearBadge();
             guide.numbers += digit;
             ui.removeCallbacks(numberDone);
             if (guide.numbers.length()>=2) chooseNumber();
-            else { guide.invalidate(); ui.postDelayed(numberDone,1800); }
+            else { guide.invalidate(); ui.postDelayed(numberDone,DIGIT_WAIT_MS); }
             return true;
         }
         if (ok && !guide.numbers.isEmpty()) { chooseNumber(); return true; }
@@ -515,21 +661,23 @@ public final class TvActivity extends Activity implements LivePlayer.Listener {
             }
             return true;
         }
-        ui.removeCallbacks(numberDone);
-        guide.numbers = "";
+        cancelNumber();
+        // CH+ advances to a higher number both in the guide and in full screen.
+        int direction = up || next ? -1 : 1;
         if (guide.menu) {
             if (more) { closeList.run(); return true; }
             if (left || right) menu.show(menu.tab() + (left ? -1 : 1));
-            else menu.move(up ? -1 : down ? 1 : prev ? -Guide.ROWS : Guide.ROWS);
+            else if (pageUp || pageDown) menu.page(pageUp ? -1 : 1);
+            else menu.move(direction);
             listTimer();
         } else if (up||down||prev||next) {
             boolean holding = event.getRepeatCount()>0;
-            int direction = up || next ? -1 : 1;
             if (guide.mode == Guide.PLAYING) {
-                stepPreview(key,direction,holding);
+                stepPreview(key,direction,holding,event.getEventTime());
                 return true;
             }
-            tune(channels.stepped(direction), holding ? 800 : 75);
+            if (holding && heldKey == 0) heldOrigin = channels.current;
+            stepTo(channels.stepped(direction),holding ? 800 : 75,holding ? -1 : event.getEventTime());
             if (holding) heldKey = key;
         } else if ((left||right) && (guide.mode==Guide.ERROR || guide.mode==Guide.NO_ENGINE)) {
             tune(channels.current,0);
@@ -537,16 +685,17 @@ public final class TvActivity extends Activity implements LivePlayer.Listener {
         return true;
     }
     void tap(float x,float y) {
+        lastStepAt = -1;
         cancelPreview();
         cancelConfirm();
         if (pad.active()) {
             int cell = guide.padCell(x,y);
             if (cell >= 0) padResult(pad.press(cell));
-            else if (x>Guide.WIDTH) closePad();
+            else if (x<0 || x>Guide.WIDTH) closePad();
             return;
         }
         if (!guide.menu) { menu(false); return; }
-        if (x>Guide.WIDTH) { closeList.run(); return; }
+        if (x<0 || x>Guide.WIDTH) { closeList.run(); return; }
         if (y>94 && y<165) {
             menu.show(guide.tabAt(x));
             listTimer();
@@ -559,7 +708,10 @@ public final class TvActivity extends Activity implements LivePlayer.Listener {
         cancelPreview();
         cancelConfirm();
         if (pad.active()) return;
-        if (guide.menu) { menu.move(direction*3); listTimer(); }
-        else tune(channels.stepped(direction),0);
+        if (guide.menu) {
+            menu.move(menu.size() <= ChannelMenu.ROWS ? direction : direction*3);
+            listTimer();
+        }
+        else stepTo(channels.stepped(direction),0,SystemClock.uptimeMillis());
     }
 }

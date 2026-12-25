@@ -40,7 +40,7 @@ final class Guide extends View {
     int mode;
     int undo = -1;
     int preview = -1;
-    boolean menu, badge, alternate, retrying, showPrevious, restoring;
+    boolean menu, badge, compact, alternate, retrying, showPrevious, restoring;
     private long began;
     String notice="", numbers="";
 
@@ -54,14 +54,15 @@ final class Guide extends View {
         setFocusableInTouchMode(true);
         setContentDescription(tv.getTitle() + "。上下键换台，确定键打开频道表，长按确定键输入台号，左键查看最近看的台。");
     }
-    void clearBadge() { badge = false; undo = -1; }
-    private boolean slowConnection() { return SystemClock.elapsedRealtime() - began >= 5000; }
+    void clearBadge() { badge = compact = false; undo = -1; }
+    long waitingMs() { return SystemClock.elapsedRealtime() - began; }
+    private boolean slowConnection() { return waitingMs() >= 5000; }
     int backChannel() {
         boolean offer = mode == ERROR || mode == NO_ENGINE || (mode == LOADING && slowConnection());
         return offer && notice.isEmpty() ? choices.slowReturn() : choices.returnTo();
     }
-    void connecting() {
-        began = SystemClock.elapsedRealtime();
+    void connecting(boolean retry) {
+        if (!retry) began = SystemClock.elapsedRealtime();
         loadingMotion = motionEnabled();
         mode = LOADING;
         clearBadge();
@@ -175,6 +176,7 @@ final class Guide extends View {
         c.scale(scale,scale);
         Channels.Station ch = list.at(list.current);
         boolean overlay = menu || pad.active();
+        boolean showBadge = badge && !overlay && numbers.isEmpty() && notice.isEmpty();
         if (mode == LOADING && showPrevious) {
             if (!overlay) switchHint(c,"正在连接",list.current);
         } else if (mode!=PLAYING) {
@@ -185,7 +187,7 @@ final class Guide extends View {
                 middle(c,ch.number()+"    "+ch.label(),640,287,50,WHITE,true);
                 if (mode==LOADING) {
                     boolean slow = slowConnection();
-                    middle(c,restoring ? "正在恢复直播" : alternate ? "正在换线路" : slow ? "连接较慢，请稍等" :
+                    middle(c,slow ? "连接较慢，请稍等" : restoring ? "正在恢复直播" : alternate ? "正在换线路" :
                         "正在连接",640,373,33,slow ? GOLD : LIGHT,false);
                     if (loadingMotion) {
                         int phase = (int)(SystemClock.uptimeMillis()/340%3);
@@ -201,13 +203,13 @@ final class Guide extends View {
                         retrying ? "稍后会自动重试" : "请检查网络，或先看其他台",640,433,30,LIGHT,false);
                 }
                 int back = backChannel();
-                if (back >= 0 && notice.isEmpty()) {
+                if (back >= 0 && notice.isEmpty() && numbers.isEmpty()) {
                     Channels.Station last = list.at(back);
                     rect(c,340,497,600,74,18,0xff1c3b50);
                     middle(c,"按返回键看  "+last.number()+"  "+last.name,640,533,32,GOLD,true);
                 }
                 String keys = mode==LOADING || mode==OFFLINE ? "上下键换台       确定键选台" :
-                    "左右键重试       确定键选台";
+                    "左右键重试       上下键换台       确定键选台";
                 middle(c,keys,640,633,29,WHITE,true);
             } else {
                 logo(c,928,272,1.65f);
@@ -216,7 +218,10 @@ final class Guide extends View {
             }
         } else if (!overlay && preview >= 0 && preview < list.count()) {
             switchHint(c,"准备换到",preview);
-        } else if (badge && !overlay) {
+        } else if (showBadge && compact && undo >= 0) {
+            rect(c,772,42,448,62,16,0xf5091929);
+            middle(c,"返回键看  "+station(undo),996,73,29,GOLD,true);
+        } else if (showBadge) {
             rect(c,60,46,1160,74,17,0xf5091929);
             neighbour(c,80,-1);
             neighbour(c,912,1);
@@ -224,7 +229,7 @@ final class Guide extends View {
             rect(c,402,52,84,62,14,GOLD);
             middle(c,ch.number(),444,82,37,DARK,true);
             middle(c,ch.label(),686,62,33,WHITE,true);
-            middle(c,undo >= 0 ? "返回键看  "+station(undo) : "长按确定键输入台号",686,103,27,GOLD,true);
+            middle(c,undo >= 0 ? "返回键看  "+station(undo) : "确定选台  ·  长按输台号",686,103,27,GOLD,true);
         }
         drawPanel(c,pad.active() ? 2 : menu ? 1 : 0);
         if (!numbers.isEmpty()) {

@@ -1,6 +1,6 @@
 """Check slow restore, Back, Hunan and recents on the isolated TV.
 
-Run python tests/tv_slow_return.py NEW_LABEL with release 1.15 installed
+Run python tests/tv_slow_return.py NEW_LABEL with release from the current manifest installed
 and CCTV-1 saved as the last successful channel. Requires Hunan Movie
 to take over five seconds on cold launch. Inspect slow49.png for the
 slow connection message and the offer to return to CCTV-1.
@@ -11,7 +11,7 @@ import sys
 import time
 
 from tv_badge import channel, is_gold
-from tv_startup import ADB
+from tv_startup import ADB, require_version
 from tv_timing import EVENT, PACKAGE, PROP, ROOT, TAG, adb, capture, screenshots, timed_shell, wait_shown
 
 
@@ -25,7 +25,7 @@ def run(label):
     require(adb('shell', 'getprop', 'ro.kernel.qemu').strip() == b'1', 'Expected emulator')
     require(b'LiveTv33' in adb('emu', 'avd', 'name').splitlines(), 'Expected LiveTv33')
     pkg = adb('shell', 'dumpsys', 'package', PACKAGE)
-    require(re.search(rb'\bversionName=1\.15\s', pkg), 'Install release 1.15 first')
+    require_version(pkg)
     dest = ROOT / 'build' / 'quality' / label
     dest.mkdir(parents=True, exist_ok=False)
     old = adb('shell', 'getprop', PROP).strip().decode()

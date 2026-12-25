@@ -1,4 +1,4 @@
-"""Remote-only 1.15 checks on LiveTv33. Start with 01 saved.
+"""Remote-only channel checks on LiveTv33. Start with 01 saved.
 
 Run python tests/tv_pad.py NEW_LABEL. Check the recorded labels visually.
 Add --numbers-only to run just the retired number and D-pad boundary checks.
@@ -10,7 +10,7 @@ import time
 
 from tv_badge import channel, is_gold
 from tv_slow_return import require
-from tv_startup import ADB
+from tv_startup import ADB, require_version
 from tv_timing import EVENT, PACKAGE, PROP, ROOT, TAG, adb, capture, timed_shell, wait_shown
 
 
@@ -19,7 +19,7 @@ def run(label, numbers_only=False):
     require(adb('shell','getprop','ro.kernel.qemu').strip()==b'1', 'Expected emulator')
     require(b'LiveTv33' in adb('emu','avd','name').splitlines(), 'Expected LiveTv33')
     pkg = adb('shell','dumpsys','package',PACKAGE)
-    require(re.search(rb'\bversionName=1\.15\s',pkg), 'Install 1.15 first')
+    require_version(pkg)
     dest = ROOT/'build/quality'/label
     dest.mkdir(exist_ok=False,parents=True)
     old = adb('shell','getprop',PROP).strip().decode()
@@ -88,8 +88,31 @@ def run(label, numbers_only=False):
         if numbers_only:
             check_numbers()
             return
-        shown(press('d'),2,'down02')
+        when = shown(press('d'),2,'down02')
+        now,_ = timed_shell('true')
+        time.sleep(max(0,3.3-(now-when)/1000))
+        compact = screen('compact02')
+        require(channel(compact) is None and
+                any(is_gold(compact,x,y) for x in range(790,1200,2) for y in range(55,97,2)),
+                'Expected only the compact Back cue after 3 seconds')
+        # Re-enter the current channel, then cancel a partial number. The
+        # existing undo should still be valid without any fresh playback.
+        before = timed_shell('input keyevent KEYCODE_0 KEYCODE_2 KEYCODE_3 KEYCODE_BACK')[0]
+        no_tune(before)
         shown(press('b'),1,'undo01')
+        before = press('crr')
+        timed_shell('input keyevent KEYCODE_CHANNEL_UP')
+        require(is_gold(screen('ch-plus'),60,289),'CH+ should move from 49 to 50')
+        timed_shell('input keyevent KEYCODE_CHANNEL_DOWN')
+        require(is_gold(screen('ch-minus'),60,216),'CH- should return to 49')
+        timed_shell('input keyevent KEYCODE_PAGE_DOWN')
+        require(is_gold(screen('short-page'),60,289),'Page Down stuck on six-row group')
+        press('b')
+        no_tune(before)
+        start = timed_shell('input keyevent KEYCODE_2; sleep 2.4; input keyevent KEYCODE_1')[0]
+        shown(start,21,'physical21')
+        shown(press('b'),1,'back01')
+        log('PASS compact Back, Hunan channel and page keys, slow physical digits')
         # Long press from an open guide must not confirm a highlighted row.
         before = press('cd')
         require(is_gold(screen('short-menu'),60,289),'Short OK menu or Down failed')

@@ -10,6 +10,7 @@ import re
 import subprocess
 import time
 from pathlib import Path
+from xml.etree import ElementTree
 
 from PIL import Image, ImageChops
 from tv_badge import channel
@@ -17,6 +18,14 @@ from tv_badge import channel
 ROOT = Path(__file__).resolve().parents[1]
 ADB = [str(ROOT / '.tools/platform-tools/adb.exe'), '-P', '5049', '-s', 'emulator-5578']
 PACKAGE = 'cn.jiankan.livetv'
+RELEASE = ElementTree.parse(ROOT/'app/AndroidManifest.xml').getroot().attrib[
+    '{http://schemas.android.com/apk/res/android}versionName']
+
+
+def require_version(pkg, suffix=''):
+    expected = RELEASE + suffix
+    if b'versionName=' + expected.encode() not in pkg.split():
+        raise RuntimeError(f'Install onlyTv {expected} on the test emulator first')
 
 
 def adb(*args):

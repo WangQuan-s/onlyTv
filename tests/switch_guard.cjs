@@ -217,16 +217,29 @@ let h=live();
 // A web player that is still preparing or temporarily buffering keeps its
 // usual grace period. Two checks must concern the same stopped programme.
 for (const mango of [true,false]) {
-  for (const failure of [{ended:true,paused:true},{error:{code:2},readyState:0}]) {
+  for (const failure of [{ended:true,paused:true},...[1,2,3,4].map(code=>({error:{code},readyState:0}))]) {
     const p=live(mango),v=p.video;
     p.step(15,15);
     Object.assign(v,failure);
     assert.equal(p.read(),-11);
     p.ms+=1000;
-    assert.equal(p.read(),-12);
+    assert.equal(p.read(),failure.error?.code===2 ? -13 : -12);
     assert.equal(p.window.__jkSwitch.pendingEnd,null);
     for (const e of ['playing','emptied','loadstart','seeking']) assert.equal(v.events[e],undefined);
   }
+}
+for (const mango of [true,false]) {
+  const p=live(mango),v=p.video;
+  p.step(15,15);
+  v.error={code:2};
+  assert.equal(p.read(),-11);
+  v.error=null;
+  p.step(18,18);
+  v.error={code:2};
+  assert.equal(p.read(),-11,'an intervening recovery cancels network evidence');
+  v.error={code:3};
+  assert.equal(p.read(),-11,'decoder error starts a new check');
+  assert.equal(p.read(),-12);
 }
 for (const mode of ['playing','emptied','loadstart','seeking','changed','advance','source',
                      'replace','mismatch','missing','recovered','switch','suspend']) {

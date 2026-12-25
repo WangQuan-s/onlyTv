@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from tv_badge import channel
 from tv_slow_return import require
-from tv_startup import ADB
+from tv_startup import ADB, require_version
 from tv_timing import EVENT, PACKAGE, PROP, ROOT, TAG, adb, capture, timed_shell, wait_shown
 
 
@@ -19,7 +19,7 @@ def run(label):
     require(adb('shell', 'getprop', 'ro.kernel.qemu').strip() == b'1', 'Expected emulator')
     require(b'LiveTv33' in adb('emu', 'avd', 'name').splitlines(), 'Expected LiveTv33')
     pkg = adb('shell', 'dumpsys', 'package', PACKAGE)
-    require(re.search(rb'\bversionName=1\.15\s', pkg), 'Install 1.15 first')
+    require_version(pkg)
     dest = ROOT / 'build/quality' / label
     dest.mkdir(parents=True, exist_ok=False)
     old = adb('shell', 'getprop', PROP).strip().decode()
@@ -99,6 +99,22 @@ def run(label):
             changes(before, [3], [3])
             shown(press('b'), 1, 'back01')
             note('PASS quick Down Down skipped 02, Back restored 01')
+
+            # Leave the 55 ms single-tap window before the second tap. Send
+            # the next taps closer together while 02 is still connecting.
+            # Check requests as well as frames: a cancelled startup is costly
+            # even when the channel never reaches the screen.
+            before = set(entries())
+            command = 'input keyevent KEYCODE_DPAD_DOWN'
+            begin, _ = timed_shell(f'{command}; sleep 0.17; {command}; sleep 0.09; '
+                                   f'{command}; sleep 0.03; {command}')
+            shown(begin, 5, 'burst05')
+            after = [line for line in entries() if line not in before]
+            attempted = [int(m[1]) for line in after if (m := re.search(rb'\btune (\d+)\s*$', line))]
+            require(attempted == [2, 5], f'Expected only 02 and 05, got {attempted}. Check key timing.')
+            changes(before, [2], [5])
+            shown(press('b'), 1, 'burst-back01')
+            note('PASS spaced Down taps skipped starts of 03 and 04, Back restored 01')
 
             # Simulate a missing release by withholding it beyond the guard.
             before = set(entries())

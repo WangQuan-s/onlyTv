@@ -27,11 +27,13 @@ def build(test_network=False):
         # Only the disposable emulator package contains the fake network signal.
         sources=[src for src in sources if src.name!='NetworkState.java']
         sources.append(Path('tests/fixtures/NetworkState.java'))
-        xml=manifest.read_text(encoding='utf-8')
+        tree=ElementTree.parse(manifest)
+        name='{http://schemas.android.com/apk/res/android}versionName'
+        root=tree.getroot()
+        root.set(name,root.attrib[name]+'-test')
         manifest=out/'AndroidManifest.xml'
-        manifest.write_text(xml.replace('android:versionName="1.15"', 'android:versionName="1.15-test"'),encoding='utf-8')
-        if 'android:versionName="1.15-test"' not in manifest.read_text(encoding='utf-8'):
-            raise ValueError('Update emulator test version before use')
+        ElementTree.register_namespace('android','http://schemas.android.com/apk/res/android')
+        tree.write(manifest,encoding='utf-8',xml_declaration=True)
     run(bt/'aapt2.exe','compile','--dir','app/res','-o',out/'res.zip')
     run(bt/'aapt2.exe','link','-I',platform,'--manifest',manifest,'-A','app/assets',
         '-o', out/'raw.apk',out/'res.zip')

@@ -9,8 +9,10 @@ import androidx.media3.datasource.DataSource;
 import androidx.media3.datasource.DataSourceInputStream;
 import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.datasource.DataSpec;
+import androidx.media3.datasource.HttpDataSource;
 import androidx.media3.datasource.TransferListener;
 import androidx.media3.exoplayer.hls.HlsDataSourceFactory;
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InterruptedIOException;
@@ -22,7 +24,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 /** Overlap one small manifest GET with decoder/player creation. A session
  * owns its own result. Also handles bounded retries of a late snapshot.
  * Video is always fetched by Media3. */
-final class OpeningPlaylist implements HlsDataSourceFactory {
+final class OpeningPlaylist extends DefaultLoadErrorHandlingPolicy implements HlsDataSourceFactory {
     private static final ExecutorService WORKERS = new ThreadPoolExecutor(
         0,2,15,TimeUnit.SECONDS,new SynchronousQueue<Runnable>());
     private final DataSource.Factory http;
@@ -30,6 +32,8 @@ final class OpeningPlaylist implements HlsDataSourceFactory {
     private final AtomicBoolean claimed = new AtomicBoolean();
     private final long began = SystemClock.elapsedRealtime();
     private final FutureTask<byte[]> first;
+    private volatile DataSpec opening;
+    private int lastStatus;
 
     OpeningPlaylist(String address) {
         http = new DefaultHttpDataSource.Factory().setConnectTimeoutMs(2300).setReadTimeoutMs(3200);
@@ -42,6 +46,26 @@ final class OpeningPlaylist implements HlsDataSourceFactory {
         return uri.toString().equals(address) && SystemClock.elapsedRealtime()-began<1200;
     }
     void cancel() { first.cancel(true); }
+
+    private static boolean rejected(int code) {
+        return code == 401 || code == 403 || code == 404 || code == 410 || code == 429;
+    }
+
+    // Media3 reuses the same DataSpec for retries of one opening task. Avoid
+    // spending the startup budget on a repeatedly rejected channel. Once the
+    // manifest opens, all refreshes and all video chunks use the stock policy.
+    @Override public long getRetryDelayMsFor(LoadErrorInfo error) {
+        if (error.mediaLoadData.dataType == C.DATA_TYPE_MANIFEST &&
+                error.loadEventInfo.dataSpec == opening && uri.equals(error.loadEventInfo.uri)) {
+            int code = error.exception instanceof HttpDataSource.InvalidResponseCodeException
+                ? ((HttpDataSource.InvalidResponseCodeException)error.exception).responseCode : 0;
+            int previous = lastStatus;
+            lastStatus = code;
+            if (code == 429 || (code == previous && error.errorCount > 1 && rejected(code)))
+                return C.TIME_UNSET;
+        } else lastStatus = 0;
+        return super.getRetryDelayMsFor(error);
+    }
 
     // A repeated, late media snapshot may be just ahead of publication.
     // Use the same small, bounded fetch. Only the station's original URL
@@ -81,7 +105,7 @@ final class OpeningPlaylist implements HlsDataSourceFactory {
 
     @Override public DataSource createDataSource(int type) {
         DataSource normal = http.createDataSource();
-        if (type!=C.DATA_TYPE_MANIFEST || first.isCancelled() || !claimed.compareAndSet(false,true))
+        if (type!=C.DATA_TYPE_MANIFEST || !claimed.compareAndSet(false,true))
             return normal;
         return new DataSource() {
             private DataSource active = normal;
@@ -89,10 +113,13 @@ final class OpeningPlaylist implements HlsDataSourceFactory {
             @Override public long open(DataSpec spec) throws IOException {
                 active = normal;
                 if (!used && uri.equals(spec.uri) && spec.httpMethod==DataSpec.HTTP_METHOD_GET &&
-                        spec.position==0 && spec.length==C.LENGTH_UNSET && spec.httpRequestHeaders.isEmpty()) {
+                        spec.position==0 && spec.uriPositionOffset==0 && spec.length==C.LENGTH_UNSET &&
+                        spec.flags==DataSpec.FLAG_ALLOW_GZIP && spec.httpRequestHeaders.isEmpty() &&
+                        spec.httpBody==null && spec.key==null && spec.customData==null) {
                     used = true;
+                    opening = spec;
                     long elapsed = SystemClock.elapsedRealtime()-began;
-                    if (elapsed<1200) {
+                    if (!first.isCancelled() && elapsed<1200) {
                         try {
                             byte[] data = first.get(1200-elapsed,TimeUnit.MILLISECONDS);
                             if (data!=null) {
@@ -104,14 +131,23 @@ final class OpeningPlaylist implements HlsDataSourceFactory {
                         } catch (InterruptedException interrupted) {
                             Thread.currentThread().interrupt();
                             throw new InterruptedIOException();
-                        } catch (CancellationException | TimeoutException | ExecutionException ignored) {
+                        } catch (ExecutionException failed) {
+                            // This identical GET already received an explicit refusal.
+                            // Pass it on so it counts as the first attempt.
+                            Throwable cause = failed.getCause();
+                            if (cause instanceof HttpDataSource.InvalidResponseCodeException &&
+                                    rejected(((HttpDataSource.InvalidResponseCodeException)cause).responseCode))
+                                throw (HttpDataSource.InvalidResponseCodeException)cause;
+                        } catch (CancellationException | TimeoutException ignored) {
                             // Let the normal HLS loader handle network errors and retries.
                         }
                     }
                 }
                 used = true;
                 cancel();
-                return active.open(spec);
+                long length = active.open(spec);
+                opening = null;
+                return length;
             }
             @Override public int read(byte[] b,int offset,int len) throws IOException {
                 return active.read(b,offset,len);

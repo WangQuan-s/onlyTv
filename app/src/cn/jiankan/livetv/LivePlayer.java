@@ -21,9 +21,24 @@ final class LivePlayer {
     private final String probe;
     private final Listener listener;
     private final DirectPlayer direct;
+    private final WebFallback fallback = new WebFallback();
+    // Retain transport errors across route changes and stop() on timeout.
+    // A page that simply loads slowly is not proof of a network outage.
+    private boolean connectionLost, rateLimited;
+    boolean connectionLost() { return connectionLost; }
+    // A reconnect may time out before it gets any response. Silence does not
+    // cancel the network failure that interrupted the working programme.
+    // Explicit refusals still replace that evidence, and 429 blocks retries.
+    private void recordFailure(int status, boolean connection) {
+        if (status == 429) rateLimited = true;
+        if (status != 0 || connection) connectionLost = connection;
+    }
+    private boolean tryingWarm;
+    private final Runnable warmTimeout = this::retryDirect;
     private boolean nativeActive, holding, retriedDirect;
     private long directSince, heldSince;
-    private Runnable transfer;
+    private Transfer transfer;
+    private static final long HOLD_MS = 5500;
     private static final long STABLE_MS = 120000;
     private static void timing(String message) {
         if (Log.isLoggable("OnlyTvTiming",Log.DEBUG)) Log.d("OnlyTvTiming",message);
@@ -40,10 +55,13 @@ final class LivePlayer {
     private int first, attempt, source, generation, errors;
     private long lastTime, lastMotion, began;
     private boolean playing, reconnected;
-    private static final long START_TIMEOUT_MS = 40000;
+    // Preserve some of the overall tune time for the second web route.
+    private static final long EMPTY_PAGE_MS = 8000;
     // Only retry a same-page switch before the page has attached the new stream.
     private static final long SWITCH_TIMEOUT_MS = 12000;
     private int pendingProbe;
+    private final WebRecovery webRecovery = new WebRecovery();
+    boolean automaticRetryBlocked() { return rateLimited || webRecovery.exhausted(); }
     private static final long STALL_TIMEOUT_MS = 17000;
     private String installProbe, checkPage, monitorPage;
     private boolean probeReady, sawFrame;
@@ -75,6 +93,7 @@ final class LivePlayer {
         view.evaluateJavascript("window.__jkSwitch && window.__jkSwitch.suspend && window.__jkSwitch.suspend()",r -> {
             if (id == generation && pausedAt != 0 && !"true".equals(r)) stop();
         });
+        if (id != generation || view == null) return;
         view.onPause();
         timer.postDelayed(this::stop,PAUSE_LIMIT_MS);
     }
@@ -93,6 +112,14 @@ final class LivePlayer {
     // Invalidate outstanding callbacks immediately, but keep an active TV page
     // through the short D-pad repeat window. Never keep two players running.
     void prepare(Channels.Station selected) {
+        connectionLost = rateLimited = false;
+        webRecovery.reset();
+        if (transfer != null && GuidePage.slow(selected)) {
+            // The shared document and its original deadline remain valid.
+            // Do not commit the previous row during the key-repeat delay.
+            transfer.target = null;
+            return;
+        }
         ++generation;
         timer.removeCallbacksAndMessages(null);
         // Keep a working channel during web page preparation only. It is
@@ -126,10 +153,12 @@ final class LivePlayer {
         preview = new GuidePage(layer);
         direct = new DirectPlayer(layer, new DirectPlayer.Listener() {
             @Override public void onPlaying() {
+                connectionLost = rateLimited = false;
+                resetFallback();
                 directSince = SystemClock.elapsedRealtime();
                 listener.onPlaying(-1);
             }
-            @Override public void onFailed(boolean temporary) {
+            @Override public void onFailed(boolean temporary, boolean connection) {
                 nativeActive = false;
                 if (holding) {
                     holding = false;
@@ -138,6 +167,8 @@ final class LivePlayer {
                     return;
                 }
                 preview.clear();
+                recordFailure(direct.failureStatus(),connection);
+                if (connection) fallback.connectionFailed(station.no,SystemClock.elapsedRealtime());
                 if (temporary && (!retriedDirect || SystemClock.elapsedRealtime()-directSince >= STABLE_MS)) {
                     retriedDirect = true;
                     nativeActive = true;
@@ -152,6 +183,7 @@ final class LivePlayer {
     }
     void stop() {
         ++generation;
+        tryingWarm = false;
         if (transfer != null) preview.clear();
         transfer = null;
         holding = false;
@@ -192,6 +224,21 @@ final class LivePlayer {
         int hd = selected.preferredPage(0,false);
         return selected.isHdPage(hd) && canReuse(selected,hd);
     }
+    void resetFallback() { fallback.clear(); }
+    // Do not open a cold web page on the strength of failures at other stations.
+    boolean preferWarm(Channels.Station selected, int choice) {
+        return selected != station && selected.directUrl != null &&
+            fallback.active(SystemClock.elapsedRealtime()) &&
+            YSP.equals(Uri.parse(selected.pages[choice]).getHost()) && canReuse(selected,choice);
+    }
+    private void retryDirect() {
+        if (!tryingWarm) return;
+        timing("warm to direct " + station.no);
+        resetFallback();
+        stop();
+        // Remain in the current activity's original 20 s tune window.
+        tune(station,first,null);
+    }
     void browse(Channels.Station item) {
         if (transfer != null) return; // Closing the menu must not abort a confirmed selection.
         // Prepare Mango only while browsing its group from a native channel.
@@ -201,11 +248,52 @@ final class LivePlayer {
         }
         preview.focus(item.pages[0]);
     }
+    // A confirmed handoff owns one Mango page, even if the viewer changes
+    // rows while it loads. A null target means the final input is pending.
+    private final class Transfer implements Runnable {
+        Channels.Station target;
+        int choice;
+        boolean ready;
+        long endedAt;
+
+        Transfer(Channels.Station target, int choice) {
+            this.target = target;
+            this.choice = choice;
+        }
+        @Override public void run() {
+            if (transfer != this) return;
+            ready = true;
+            long now = SystemClock.elapsedRealtime();
+            if (target == null) {
+                if (endedAt == 0 && (!nativeActive || now-heldSince >= HOLD_MS)) {
+                    // The old picture was lost or reached its limit before
+                    // key-up. Keep the page gated until the final tune().
+                    endedAt = now;
+                    holding = false;
+                    if (nativeActive) direct.stop();
+                    nativeActive = false;
+                    listener.onLoading(0,false);
+                }
+                return;
+            }
+            timing("hold end " + target.no + " atMs " + (endedAt == 0 ? now : endedAt));
+            transfer = null; // stop() must leave the prepared page for launch().
+            stop();
+            tune(target,choice,null);
+        }
+    }
     void tune(Channels.Station selected, int preferred, OpeningPlaylist opening) {
         int choice = Channels.wrap(preferred,selected.pages.length);
         if (opening != null && (holding || !opening.matches(selected.directUrl))) {
             opening.cancel();
             opening = null;
+        }
+        if (transfer != null && GuidePage.slow(selected)) {
+            transfer.target = selected;
+            transfer.choice = choice;
+            timing("hold retarget " + selected.no);
+            if (transfer.ready) transfer.run();
+            return;
         }
         if (holding && selected == station) {
             holding = false;
@@ -215,29 +303,23 @@ final class LivePlayer {
             return;
         }
         if (holding) {
-            final int id = generation;
             heldSince = SystemClock.elapsedRealtime();
             timing("hold start " + selected.no);
-            transfer = () -> {
-                if (id != generation || transfer == null) return;
-                timing("hold end " + selected.no);
-                transfer = null;
-                stop();
-                tune(selected,choice,null);
-            };
-            timer.postDelayed(transfer,5500);
+            transfer = new Transfer(selected,choice);
+            timer.postDelayed(transfer,HOLD_MS);
             preview.prepare(selected.pages[choice], transfer);
             return;
         }
         boolean keep = canReuse(selected,choice);
         boolean resumeBackup = keep && selected == station && choice == source;
+        tryingWarm = keep && preferWarm(selected,choice);
         if (!keep) stop();
         station = selected;
         first = choice;
         attempt = 0;
         reconnected = false;
         retryStartup = false;
-        if (station.directUrl != null && !resumeBackup) {
+        if (station.directUrl != null && !resumeBackup && !tryingWarm) {
             preview.clear();
             if (keep) stop();
             playing = false;
@@ -246,11 +328,24 @@ final class LivePlayer {
             direct.start(station,opening,false);
         } else {
             if (opening != null) opening.cancel();
+            if (tryingWarm) {
+                timing("prefer warm " + selected.no);
+                timer.postDelayed(warmTimeout,5000);
+            }
             launch(keep);
         }
     }
     private void next() {
+        if (tryingWarm) { retryDirect(); return; }
         stop();
+        if (playing) {
+            webRecovery.interrupted();
+            if (webRecovery.exhausted()) {
+                trace("reconnect limit");
+                listener.onFailure(false);
+                return;
+            }
+        }
         // A stalled primary stream can accumulate a large broadcast delay.
         // On CCTV-1 try the independent player before retrying the same page.
         if (playing && station.no == 1 && station.pages.length > 1 &&
@@ -301,7 +396,9 @@ final class LivePlayer {
         fromGuide = ready != null && !ready.confirmed;
         autoHd = station.no == 1 && station.isHdPage(source) && station.pages.length > 1 && attempt == 0;
         selectionStart = SystemClock.elapsedRealtime();
-        trace(fromGuide ? "prepared" : keep ? "reuse" : "open");
+        trace(ready != null ? "prepared" : keep ? "reuse" : "open");
+        if (!keep && MANGO.equals(host))
+            timing("mango preheat " + station.no + (ready != null && ready.preloaded ? " hit" : " miss"));
         if (SHANXI.equals(host) && attempt == 0) retryStartup = true;
         String pid = entry.getQueryParameter("pid");
         String task = "{id:" + id + ",fast:" + keep +
@@ -329,6 +426,7 @@ final class LivePlayer {
         attached = false;
         sawFrame = false;
         lastTime = -1;
+        webRecovery.newPage();
         errors = 0;
         if (!keep) {
             try {
@@ -381,14 +479,24 @@ final class LivePlayer {
                 if (!request.isForMainFrame()) return !"https".equals(request.getUrl().getScheme());
                 return !allowed(request.getUrl().toString(),host);
             }
+            private void pageError(WebView w, int code) {
+                if (id != generation || view != w) return;
+                recordFailure(0,code == ERROR_HOST_LOOKUP || code == ERROR_CONNECT ||
+                    code == ERROR_TIMEOUT || code == ERROR_IO);
+                failed(id);
+            }
             @Override public void onReceivedError(WebView w, int code, String message, String link) {
-                if (Build.VERSION.SDK_INT < 23) failed(id);
+                if (Build.VERSION.SDK_INT < 23) pageError(w,code);
             }
             @Override public void onReceivedError(WebView w, WebResourceRequest req, WebResourceError error) {
-                if (req.isForMainFrame()) failed(id);
+                if (req.isForMainFrame()) pageError(w,error.getErrorCode());
             }
             @Override public void onReceivedHttpError(WebView w, WebResourceRequest req, WebResourceResponse response) {
-                if (req.isForMainFrame() && response.getStatusCode() >= 400) failed(id);
+                if (id != generation || view != w || !req.isForMainFrame()) return;
+                int code = response.getStatusCode();
+                if (code < 400) return;
+                recordFailure(code,code == 408 || code == 500 || code == 502 || code == 503 || code == 504);
+                failed(id);
             }
             @Override public boolean onRenderProcessGone(WebView w, RenderProcessGoneDetail detail) {
                 if (view == w) {
@@ -405,11 +513,13 @@ final class LivePlayer {
         else if (!keep) view.loadUrl(url);
         // The preparation phase is part of the original startup budget.
         lastMotion = ready != null && ready.confirmed ? heldSince : SystemClock.elapsedRealtime();
-        timer.postDelayed(tick,keep ? 0 : 150);
+        // A prepared or reused document can already accept the first probe.
+        timer.postDelayed(tick,keep || ready != null ? 0 : 150);
     }
     private void reopen(int id) {
         timer.post(() -> {
             if (generation == id && view != null) {
+                if (tryingWarm) { retryDirect(); return; }
                 stop();
                 launch(false);
             }
@@ -422,13 +532,17 @@ final class LivePlayer {
             long stallLimit = autoHd ? 8000 : STALL_TIMEOUT_MS;
             // Give an attached decoder time to render. Don't wait out an
             // empty HD page when CCTV-1 has an independent backup.
-            long startLimit = START_TIMEOUT_MS;
+            // The activity owns the overall deadline. These shorter limits
+            // only decide when to try another route within that deadline.
+            long startLimit = Long.MAX_VALUE;
             boolean dual = station.no == 1 && station.pages.length > 1;
             if (station.no == 43 && retryStartup && !attached) startLimit = 10000;
             if (dual) {
                 if (attempt == 0) startLimit = attached ? 18000 : pageReady ? 15500 : 10500;
-                else if (retryStartup && attempt == 1) startLimit = attached ? 24000 : 16000;
+                else if (retryStartup && attempt == 1 && !attached) startLimit = 16000;
                 if (sawFrame) startLimit = 5000;
+            } else if (attempt == 0 && station.pages.length > 1 && !attached) {
+                startLimit = EMPTY_PAGE_MS;
             }
             long limit = playing ? stallLimit : inPage || fromGuide ? SWITCH_TIMEOUT_MS : startLimit;
             if (now-lastMotion > limit) {
@@ -452,6 +566,11 @@ final class LivePlayer {
                 if (result == null) return;
                 try {
                     long t = Long.parseLong(result);
+                    if ((playing || t >= 0) && webRecovery.frozen(t,lastTime,SystemClock.elapsedRealtime())) {
+                        trace("confirmed stall");
+                        failed(id);
+                        return;
+                    }
                     probeReady = t != -9;
                     if (!probeReady) return;
                     if (t == -8 && dual && !playing) {
@@ -488,8 +607,9 @@ final class LivePlayer {
                         timer.postDelayed(this,1000);
                         return;
                     }
-                    if (playing && t == -12) {
-                        trace("ended or failed");
+                    if (playing && (t == -12 || t == -13)) {
+                        if (t == -13) recordFailure(0,true);
+                        trace(t == -13 ? "media network error" : "ended or failed");
                         failed(id);
                         return;
                     }
@@ -511,11 +631,14 @@ final class LivePlayer {
                         if (!playing || t > lastTime) {
                             lastMotion = SystemClock.elapsedRealtime();
                             if (!playing) {
+                                timer.removeCallbacks(warmTimeout);
+                                tryingWarm = false;
                                 playing = true;
                                 fromGuide = false;
                                 retryStartup = false;
                                 inPage = false;
                                 began = lastMotion;
+                                connectionLost = rateLimited = false;
                                 listener.onPlaying(source);
                             }
                         }

@@ -5,6 +5,7 @@ import android.content.Context;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.webkit.*;
 import android.widget.FrameLayout;
 import android.view.View;
@@ -14,10 +15,14 @@ import java.util.concurrent.TimeUnit;
 /** Prepare the shared Hunan player without interrupting the current station. */
 final class GuidePage {
     private static final String HUNAN_PAGE = "https://www.mgtv.com/live-new?_source_=C";
+    private static final long IDLE_MS = 10000;
+    // Leave room for the 5.5 s handoff and input debounce before the 24 s media gate.
+    private static final long PREVIEW_LIMIT_MS = 16000;
     private final Context context;
     private final FrameLayout layer;
     private final Handler ui = new Handler(Looper.getMainLooper());
-    private String target;
+    private String target, focusedUrl;
+    private final Runnable expire = this::clear;
     private Ready pending;
 
     GuidePage(FrameLayout layer) { this.layer = layer; this.context = layer.getContext(); }
@@ -37,13 +42,14 @@ final class GuidePage {
     void prepare(String url, Runnable release) {
         String page = document(url);
         ui.removeCallbacksAndMessages(null);
-        if (!page.equals(target) || (pending != null && pending.failed)) {
+        if (!page.equals(target) || (pending != null && (pending.failed ||
+                SystemClock.elapsedRealtime()-pending.createdAt >= PREVIEW_LIMIT_MS))) {
             clear();
             target = page;
         }
         try {
             boolean start = pending == null;
-            if (start) pending = new Ready(new WebView(context));
+            if (start) pending = new Ready(new WebView(context),false);
             pending.confirmed = true;
             if (start) pending.begin(page);
         } catch (RuntimeException | LinkageError unavailable) {
@@ -61,23 +67,35 @@ final class GuidePage {
 
     void focus(String url) {
         String page = document(url);
-        if (page.equals(target)) return;
+        if (page.equals(target)) {
+            // Moving between rows changes the fragment but not the document.
+            // Merely redrawing a row must not keep an idle page alive.
+            if (!url.equals(focusedUrl) && pending != null && !pending.confirmed) expireWhenIdle();
+            focusedUrl = url;
+            return;
+        }
         clear();
         if (!HUNAN_PAGE.equals(page)) return;
         target = page;
+        focusedUrl = url;
         ui.postDelayed(() -> {
             try {
-                pending = new Ready(new WebView(context));
+                pending = new Ready(new WebView(context),true);
                 pending.begin(page);
-                ui.postDelayed(this::clear,10000);
+                expireWhenIdle();
             } catch (RuntimeException | LinkageError unavailable) {
                 clear();
             }
         },750);
     }
+    private void expireWhenIdle() {
+        ui.removeCallbacks(expire);
+        long age = SystemClock.elapsedRealtime()-pending.createdAt;
+        ui.postDelayed(expire,Math.min(IDLE_MS,Math.max(0,PREVIEW_LIMIT_MS-age)));
+    }
     void clear() {
         ui.removeCallbacksAndMessages(null);
-        target = null;
+        target = focusedUrl = null;
         Ready old = pending;
         pending = null;
         if (old != null) {
@@ -100,6 +118,8 @@ final class GuidePage {
 
     final class Ready extends WebViewClient {
         final WebView view;
+        final long createdAt = SystemClock.elapsedRealtime();
+        final boolean preloaded;
         final CountDownLatch gate = new CountDownLatch(1);
         volatile boolean active, failed, mediaRequested;
         boolean confirmed;
@@ -125,7 +145,10 @@ final class GuidePage {
                 else ui.postDelayed(this::checkVideo,140);
             });
         }
-        Ready(WebView view) { this.view = view; }
+        Ready(WebView view, boolean preloaded) {
+            this.view = view;
+            this.preloaded = preloaded;
+        }
 
         @SuppressLint("SetJavaScriptEnabled")
         void begin(String page) {

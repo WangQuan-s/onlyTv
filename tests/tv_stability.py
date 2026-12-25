@@ -8,6 +8,7 @@ import shlex
 
 from tv_live import ADB, PACKAGE, PROP, ROOT, adb, measure, summarize, timed_shell, wait_shown
 from tv_channels import command, station_rows
+from tv_startup import require_version
 
 
 def run(label, stations, seconds):
@@ -15,9 +16,7 @@ def run(label, stations, seconds):
             adb('shell', 'getprop', 'ro.kernel.qemu').strip() != b'1' or
             b'LiveTv33' not in adb('emu', 'avd', 'name').splitlines()):
         raise RuntimeError('Expected the dedicated TV emulator on port 5049')
-    version = re.search(rb'\bversionName=(\S+)', adb('shell', 'dumpsys', 'package', PACKAGE))
-    if not version or version[1] != b'1.15':
-        raise RuntimeError('Use the 1.15 release APK')
+    require_version(adb('shell', 'dumpsys', 'package', PACKAGE))
     items = dict(station_rows())
     if any(n not in items or not items[n][-1].endswith('.m3u8') for n in stations):
         raise RuntimeError('Use direct channels only')
