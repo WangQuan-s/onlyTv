@@ -1,0 +1,25 @@
+name: Publish signed onlyTv 1.23
+on:
+  push:
+    branches: [apk-v1.23]
+    paths: [.github/workflows/publish-1.23.yml]
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    if: github.repository == 'WangQuan-s/onlyTv' && github.event.before == '5c6219bde24c63c3ba9255e31c5f234b01dd167a'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify the signed package and publish it against the tested source
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/WangQuan-s/onlyTv/git/blobs/31eec3ea3576157063eb5bab44a92363dd389902 --jq .content | base64 --decode > onlyTv-1.23.apk
+          echo '4c724933e3a8dfce8c342d96fb0684651f206f4686f59782106c24260cc97f89  onlyTv-1.23.apk' | sha256sum --check -
+          gh api repos/WangQuan-s/onlyTv/git/blobs/9bc7edbc0e97049b2848a5707fb9670e9de46a23 --jq .content | base64 --decode > RELEASE.md
+          gh release create v1.23 onlyTv-1.23.apk --repo WangQuan-s/onlyTv --target ddf0331c998f8d3ee648adb54b29bdeb66b63124 --title 'onlyTv 1.23' --notes-file RELEASE.md --latest
