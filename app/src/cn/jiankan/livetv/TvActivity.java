@@ -39,6 +39,7 @@ public final class TvActivity extends Activity implements LivePlayer.Listener {
     private static final int FULL_BADGE_MS = 3000, UNDO_MS = 8000;
     private static final int EXIT_MS = 4000;
     private int confirmKey;
+    private long confirmDownAt;
     private boolean returning;
     private int source;
     private long backTime;
@@ -49,15 +50,20 @@ public final class TvActivity extends Activity implements LivePlayer.Listener {
     private int heldOrigin;
     // During loading, repeats change the selected row before key-up.
     // An interrupted gesture must not commit the last unconfirmed row.
-    private void cancelHeldSelection() {
+    private void discardHeldSelection() {
         if (heldKey == 0) return;
+        if (repeatKey == heldKey) repeatKey = 0;
         heldKey = 0;
         ui.removeCallbacks(start);
-        if (active) tune(heldOrigin,0);
-        else channels.select(heldOrigin); // onResume starts playback.
+        channels.select(heldOrigin);
+    }
+    private void cancelHeldSelection() {
+        if (heldKey == 0) return;
+        discardHeldSelection();
+        if (active) tune(channels.current,0); // Otherwise onResume starts playback.
     }
     private int previewKey, pending = -1;
-    private long previewAt, lastStepAt = -1;
+    private long previewAt, lastStepAt = -1, lastStepGap;
     private boolean queuedStep;
     private final Runnable commit = this::commitPreview;
     private final Runnable reveal = this::showPreview;
@@ -89,7 +95,9 @@ public final class TvActivity extends Activity implements LivePlayer.Listener {
     }
     private void commitPreview() {
         if (pending < 0) return;
-        if (!active || guide.mode != Guide.PLAYING || channels.current == pending) {
+        // The old player may have entered recovery during a press or the
+        // 55 ms key-up window. Only the viewer can cancel this selection.
+        if (!active || channels.current == pending) {
             cancelPreview();
             return;
         }
@@ -103,11 +111,13 @@ public final class TvActivity extends Activity implements LivePlayer.Listener {
     // allowing a little jitter without penalising fast remotes.
     private void stepTo(int choice, int delay, long when) {
         long gap = when-lastStepAt;
-        if (guide.mode == Guide.LOADING && lastStepAt >= 0 && gap >= 0 && gap <= 320) {
-            delay = TapCadence.delay(gap,queuedStep);
+        boolean burst = guide.mode == Guide.LOADING && lastStepAt >= 0 && gap >= 0 && gap <= 320;
+        if (burst) {
+            delay = TapCadence.delay(gap,queuedStep,lastStepGap);
             previewLog("coalesce "+channels.at(choice).no+" delay "+delay);
         }
         tune(choice,delay);
+        lastStepGap = burst ? gap : 0;
         if (guide.mode == Guide.LOADING) lastStepAt = when;
     }
     // While a key is held the decoder stays on the programme being watched.
@@ -159,7 +169,7 @@ public final class TvActivity extends Activity implements LivePlayer.Listener {
             offlineSince = -1;
             if (offline && guide.mode != Guide.OFFLINE) {
                 goOffline();
-            } else if (!offline && guide.mode == Guide.OFFLINE && heldKey == 0) {
+            } else if (!offline && guide.mode == Guide.OFFLINE && heldKey == 0 && pending < 0) {
                 // Reconnect the chosen station, even if the cursor has moved
                 // to a different row while the viewer is browsing.
                 retryUsed = false;
@@ -271,6 +281,7 @@ public final class TvActivity extends Activity implements LivePlayer.Listener {
         super.onPause();
     }
     @Override protected void onDestroy() {
+        cancelOpening();
         player.browse(null);
         player.stop();
         super.onDestroy();
@@ -335,11 +346,11 @@ public final class TvActivity extends Activity implements LivePlayer.Listener {
         lastStepAt = -1;
         queuedStep = false;
         player.resetFallback();
-        cancelPreview();
         cancelOpening();
-        ui.removeCallbacks(start);
+        // Preserve the key-up (and its missing-key timeout) while offline.
+        // A cancelled repeat can still restore the last committed station.
+        if (heldKey == 0) ui.removeCallbacks(start);
         ui.removeCallbacks(timeout);
-        heldKey = 0;
         player.browse(null);
         player.stop();
         guide.showPrevious = false;
@@ -356,12 +367,13 @@ public final class TvActivity extends Activity implements LivePlayer.Listener {
     }
     @Override public void onRestoring() {
         lastStepAt = -1;
-        cancelPreview();
         if (guide.mode != Guide.LOADING) beginWait();
         guide.restoring = true;
     }
+    @Override public long remainingTuneMs() {
+        return guide.mode == Guide.LOADING ? Math.max(0,TUNE_LIMIT_MS-guide.waitingMs()) : 0;
+    }
     @Override public void onLoading(int page, boolean backup) {
-        cancelPreview();
         guide.showPrevious = guide.restoring = false;
         if (guide.mode != Guide.LOADING) beginWait();
         guide.alternate = backup;
@@ -418,7 +430,6 @@ public final class TvActivity extends Activity implements LivePlayer.Listener {
     }
     @Override public void onFailure(boolean missing) {
         lastStepAt = -1;
-        cancelPreview();
         if (!active) return;
         if (NetworkState.offline(this)) {
             goOffline();
@@ -431,7 +442,8 @@ public final class TvActivity extends Activity implements LivePlayer.Listener {
         guide.mode = missing ? Guide.NO_ENGINE : Guide.ERROR;
         boolean canRetry = !missing && !player.automaticRetryBlocked();
         guide.retrying = canRetry && !retryUsed &&
-            guide.waitingMs() + RETRY_DELAY_MS + MIN_RETRY_MS <= TUNE_LIMIT_MS;
+            guide.waitingMs() + RETRY_DELAY_MS + MIN_RETRY_MS <= TUNE_LIMIT_MS &&
+            recovery.takeEarlyRetry();
         if (guide.retrying) {
             retryUsed = true;
             ui.postDelayed(start,RETRY_DELAY_MS);
@@ -541,6 +553,8 @@ public final class TvActivity extends Activity implements LivePlayer.Listener {
         cancelConfirm();
         if (pending >= 0) {
             cancelPreview();
+        } else if (heldKey != 0) {
+            cancelHeldSelection();
         } else if (pad.active()) {
             closePad();
         } else if (!guide.numbers.isEmpty()) {
@@ -579,9 +593,12 @@ public final class TvActivity extends Activity implements LivePlayer.Listener {
         if (!ok&&!up&&!down&&!left&&!right&&!prev&&!next&&!back&&!more&&digit<0)
             return super.dispatchKeyEvent(event);
         if (!active) return true;
+        // A missing release must not lend its long-press timer to the next
+        // OK. Older releases can also arrive after the window regains focus.
+        if (ok && confirmKey != 0 && event.getDownTime() < confirmDownAt) return true;
         if (ok && event.getAction() == KeyEvent.ACTION_UP) {
             if (key != confirmKey) return true;
-            if (!event.isCanceled() && event.getEventTime()-event.getDownTime() >= HOLD_OK_MS) {
+            if (!event.isCanceled() && event.getEventTime()-confirmDownAt >= HOLD_OK_MS) {
                 openPad();
             } else {
                 cancelConfirm();
@@ -628,6 +645,7 @@ public final class TvActivity extends Activity implements LivePlayer.Listener {
         if (!up && !down && !prev && !next) {
             lastStepAt = -1;
             cancelPreview();
+            cancelHeldSelection();
         }
         backTime = 0;
         guide.notice = "";
@@ -654,9 +672,11 @@ public final class TvActivity extends Activity implements LivePlayer.Listener {
         if (ok) {
             // Some TV remotes send no repeated key events, only down/up.
             // Defer short press until release so the guide never flashes.
-            if (confirmKey == 0) {
+            if (confirmKey == 0 || event.getDownTime() > confirmDownAt) {
+                cancelConfirm();
                 confirmKey = key;
-                ui.postAtTime(longConfirm,event.getDownTime()+HOLD_OK_MS);
+                confirmDownAt = event.getDownTime();
+                ui.postAtTime(longConfirm,confirmDownAt+HOLD_OK_MS);
                 if (guide.menu) listTimer();
             }
             return true;
@@ -672,7 +692,7 @@ public final class TvActivity extends Activity implements LivePlayer.Listener {
             listTimer();
         } else if (up||down||prev||next) {
             boolean holding = event.getRepeatCount()>0;
-            if (guide.mode == Guide.PLAYING) {
+            if (guide.mode == Guide.PLAYING || pending >= 0) {
                 stepPreview(key,direction,holding,event.getEventTime());
                 return true;
             }
@@ -688,6 +708,7 @@ public final class TvActivity extends Activity implements LivePlayer.Listener {
         lastStepAt = -1;
         cancelPreview();
         cancelConfirm();
+        cancelHeldSelection();
         if (pad.active()) {
             int cell = guide.padCell(x,y);
             if (cell >= 0) padResult(pad.press(cell));
@@ -707,6 +728,8 @@ public final class TvActivity extends Activity implements LivePlayer.Listener {
     void swipe(int direction) {
         cancelPreview();
         cancelConfirm();
+        // stepTo below will start playback, so avoid an intermediate tune.
+        discardHeldSelection();
         if (pad.active()) return;
         if (guide.menu) {
             menu.move(menu.size() <= ChannelMenu.ROWS ? direction : direction*3);

@@ -22,10 +22,13 @@ final class TvPage {
     }
     private TvPage(String url,String agent) {
         task = new FutureTask<>(() -> fetch(url,agent));
-        EXECUTOR.execute(task);
+        try { EXECUTOR.execute(task); }
+        catch (RejectedExecutionException busy) { task.cancel(false); }
     }
-    // A rapid sequence of channel changes must not create unbounded workers.
-    private static final ExecutorService EXECUTOR = Executors.newFixedThreadPool(2);
+    // Never queue obsolete page fetches behind blocked sockets. A saturated
+    // preloader simply lets WebView fetch the document itself.
+    private static final ExecutorService EXECUTOR = new ThreadPoolExecutor(
+        0,2,15,TimeUnit.SECONDS,new SynchronousQueue<Runnable>());
     WebResourceResponse response() {
         if (!taken.compareAndSet(false,true)) return null;
         try {

@@ -25,6 +25,7 @@ function setup(mango,one=false) {
   const document = {body:{},getElementById:()=>true,
     querySelector:sel=>sel.includes('.channels')||sel==='.tv-main-con-r'?panel:holder};
   page.window={};
+  page.document=document;
   document.querySelectorAll=()=>[page.video];
   const run = vm.runInNewContext(probe,{window:page.window,document,location,Date:{now:()=>page.ms},performance:{now:()=>page.ms}});
   page.task=task;
@@ -191,6 +192,16 @@ for (let withVideo of [true,false]) {
   assert.equal(h.video.muted,true);
 }
 console.log('Passed same-player, replacement-player, missing default and stale channel tests.');
+for (const change of ['switch','replace']) {
+  const p=setup(true),old=p.video;
+  assert.equal(p.read(),-3);
+  assert.equal(typeof old.events.emptied,'function');
+  if(change==='switch')p.task.id++;
+  else p.video=makeVideo();
+  p.read();
+  assert.equal(old.events.emptied,undefined);
+  assert.equal(old.events.loadstart,undefined);
+}
 function ranges(...pairs) {
   return {length:pairs.length,start:i=>pairs[i][0],end:i=>pairs[i][1]};
 }
@@ -214,6 +225,52 @@ function live(mango=true,one=false) {
   return p;
 }
 let h=live();
+// A playing media clock can follow audio while the last video frame is
+// stuck. Only a counter that actually advanced can supply stall evidence.
+for (const mango of [true,false]) {
+  const p=live(mango),v=p.video;
+  let frames=100, drops=1;
+  v.getVideoPlaybackQuality=()=>({totalVideoFrames:frames,droppedVideoFrames:drops});
+  p.step(15,15);
+  for(const n of [17,21]) {
+    frames+=60;
+    p.step(n,v.currentTime+13);
+  }
+  assert.equal(v.playbackRate,1.03);
+  for(let i=0;i<6;i++) {
+    // Frames dropped before presentation must not look like a recovery.
+    if(i%2) {frames+=60;drops+=60;}
+    p.ms+=2500;v.currentTime+=2.5;
+    assert.equal(p.read(),-14,'clock advances without video');
+    assert.equal(v.playbackRate,1,'pause catch-up until real frames resume');
+  }
+  frames+=5;
+  assert.equal(p.step(45,45),0);
+  assert.equal(v.playbackRate,1);
+}
+for(const mode of ['zero','fixed','unsupported','invalid','reset','source','replace','switch','seeking','hidden','buffering']){
+  const p=live(),v=p.video;
+  let frames=mode==='zero'?0:20;
+  v.getVideoPlaybackQuality=()=>({totalVideoFrames:frames,droppedVideoFrames:0});
+  p.step(10,10);
+  if(!['zero','fixed'].includes(mode))frames+=30;
+  p.step(12,12);
+  if(mode==='unsupported')v.getVideoPlaybackQuality=()=>{throw Error('no counter')};
+  if(mode==='invalid')v.getVideoPlaybackQuality=()=>({totalVideoFrames:NaN,droppedVideoFrames:0});
+  if(mode==='reset')frames=2;
+  if(mode==='source')v.currentSrc='new-stream';
+  if(mode==='replace')p.video=Object.assign(makeVideo(),{getVideoPlaybackQuality:v.getVideoPlaybackQuality});
+  if(mode==='switch')p.task.id++;
+  if(mode==='seeking')v.seeking=true;
+  if(mode==='hidden')p.document.hidden=true;
+  if(mode==='buffering')v.readyState=2;
+  for(let i=0;i<8;i++){
+    p.ms+=2500;p.video.currentTime+=2.5;
+    assert.equal(p.read(),Math.round(p.video.currentTime*1000),mode);
+    v.seeking=false;p.document.hidden=false;v.readyState=4;
+  }
+}
+console.log('Passed video stall, counter reset and fallback checks.');
 // A web player that is still preparing or temporarily buffering keeps its
 // usual grace period. Two checks must concern the same stopped programme.
 for (const mango of [true,false]) {

@@ -78,7 +78,7 @@ final class DirectPlayer {
         private final TextureView screen = new TextureView(layer.getContext());
         private long motion = SystemClock.elapsedRealtime();
         private long previous = Long.MIN_VALUE;
-        private boolean playing;
+        private boolean playing, playerError;
         private float aspect;
         private ExoPlayer player;
         private Surface surface;
@@ -125,14 +125,16 @@ final class DirectPlayer {
         }
 
         @Override public void onPlayerError(PlaybackException error) {
+            if (current != this || playerError) return;
+            playerError = true;
             int code = error.errorCode;
             // Only established channels get a single native reconnect.
             // A rejected URL or a rate limit should not be retried here.
             for (Throwable cause=error.getCause();cause!=null;cause=cause.getCause()) {
                 if (cause instanceof HttpDataSource.InvalidResponseCodeException) {
                     int status = ((HttpDataSource.InvalidResponseCodeException)cause).responseCode;
-                    if (current == this) failureStatus = status;
-                    boolean temporary = status==408 || status==500 || status==502 || status==503 || status==504;
+                    failureStatus = status;
+                    boolean temporary = OpeningPlaylist.connectionError(status);
                     fail(temporary,temporary);
                     return;
                 }
@@ -142,8 +144,7 @@ final class DirectPlayer {
                     return;
                 }
             }
-            boolean connection = code == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
-                code == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT;
+            boolean connection = OpeningPlaylist.networkCode(code);
             fail(connection || code == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW,connection);
         }
         @Override public void onPlaybackStateChanged(int state) {
@@ -252,14 +253,20 @@ final class DirectPlayer {
                 return;
             }
             // A queued texture callback can still deliver a fresh picture.
+            // A final player error takes precedence over any pending retry,
+            // even when its cleanup is queued behind this timeout.
             long last = motion;
             ui.post(() -> {
-                if (current != this) return;
+                if (current != this || playerError) return;
                 if (last != motion) { checkProgress(); return; }
                 if (Log.isLoggable("OnlyTvTiming",Log.DEBUG))
                     Log.d("OnlyTvTiming",playing ? "native stalled" : "native startup timeout");
-                // A late decoder alone does not prove a service outage.
-                finishFailure(playing,false);
+                // Preserve a pending transport error across fallback. A late
+                // decoder alone still cannot qualify for network retries.
+                int pending = playlist.pendingFailure();
+                boolean connection = OpeningPlaylist.connectionError(pending);
+                failureStatus = Math.max(0,pending);
+                finishFailure(playing && (pending == 0 || connection),connection);
             });
         }
 

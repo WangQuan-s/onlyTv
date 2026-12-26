@@ -94,6 +94,9 @@ final class GuidePage {
         ui.postDelayed(expire,Math.min(IDLE_MS,Math.max(0,PREVIEW_LIMIT_MS-age)));
     }
     void clear() {
+        clear(false);
+    }
+    private void clear(boolean rendererGone) {
         ui.removeCallbacksAndMessages(null);
         target = focusedUrl = null;
         Ready old = pending;
@@ -102,7 +105,7 @@ final class GuidePage {
             old.release = null;
             old.gate.countDown();
             if (old.view.getParent() == layer) layer.removeView(old.view);
-            old.view.stopLoading();
+            if (!rendererGone) old.view.stopLoading();
             old.view.destroy();
         }
     }
@@ -204,7 +207,7 @@ final class GuidePage {
         @Override public boolean onRenderProcessGone(WebView v, RenderProcessGoneDetail detail) {
             if (pending == this) {
                 Runnable retry = release;
-                clear();
+                clear(true);
                 if (retry != null) ui.post(retry);
             }
             return true;

@@ -4,17 +4,25 @@ import java.util.Random;
 
 /** Deterministic delivery model, with no device or wall-clock dependencies. */
 public final class LivePaceJitterTest {
-    private static int runs;
+    private int runs;
+    private final int initial;
+    private final float normal;
+    private long finalLag;
+
+    private LivePaceJitterTest(int initial,float normal) {
+        this.initial=initial;
+        this.normal=normal;
+    }
 
     // One complete segment every 10 s. Age is the gap from the newest
     // available frame to the live clock at an on-time delivery.
-    private static int trial(int age, int jitterMax, int spike, boolean signalLate, int count) {
+    private int trial(int age, int jitterMax, int spike, boolean signalLate, int count) {
         int stalls = 0;
         for (int seed=0; seed<count; seed++) {
             runs++;
             Random random = new Random(20261225 + seed);
             LivePace pace = new LivePace();
-            double offset = 24000;
+            double offset = initial;
             int published = 0, next = 10000, jitter = 0;
             boolean stalled = false;
             for (int t=0; t<=360000; t+=50) {
@@ -32,18 +40,18 @@ public final class LivePaceJitterTest {
                     pace.stall(t);
                 }
                 if (stalled && buffer >= 1500) stalled = false;
-                float rate = pace.adjust(t,Math.round(offset),Math.max(0,buffer),1f,true,false);
-                if (rate > 1.02005f || rate < .98495f || (rate > 1 && buffer < 6000))
+                float rate = pace.adjust(t,Math.round(offset),Math.max(0,buffer),normal,true,false);
+                if (rate > Math.max(normal,1.02005f) || rate < .98495f ||
+                        (rate > 1 && buffer < 3000) || (rate > normal && buffer < 6000))
                     throw new AssertionError("Invalid speed at "+t+" seed "+seed);
                 offset += stalled ? 50 : 50*(1-rate);
             }
+            finalLag += Math.round(offset);
         }
         return stalls;
     }
 
-    public static void main(String[] args) {
-        int spikes = trial(8000,500,3300,false,100);
-        if (spikes != 0) throw new AssertionError("Buffer drained in "+spikes+" spike trials");
+    private void grid(int limit,int spikeLimit) {
         int stalls = 0;
         for (int age : new int[]{6000,6400,6600,6800,7000,7200,7500,8000,8200,9000}) {
             for (int jitter : new int[]{0,500,1000,2000,3500,4000})
@@ -52,8 +60,21 @@ public final class LivePaceJitterTest {
             stalls += trial(age,4000,0,true,30);
             stalls += trial(age,500,3800,false,30);
         }
-        // 1.19 baseline across 2,700 scenarios, including prolonged poor links.
-        if (stalls > 171) throw new AssertionError("Increased stall count "+stalls);
-        System.out.println(runs+" synthetic sessions, "+spikes+" spike stalls, "+stalls+" grid stalls.");
+        long mean = Math.round((double)finalLag/runs);
+        int spikes = trial(8000,500,3300,false,100);
+        System.out.println(runs+" synthetic sessions at "+initial+"ms / "+normal+"x, "+
+            stalls+" grid stalls, mean end offset "+mean+"ms, "+spikes+" spike stalls.");
+        if (stalls > limit || spikes > spikeLimit) throw new AssertionError("Increased stall count");
+    }
+
+    public static void main(String[] args) {
+        // Run the same grid against older policies with --report to compare
+        // outcomes without imposing the new regression thresholds on them.
+        boolean report = args.length==1 && "--report".equals(args[0]);
+        int any = Integer.MAX_VALUE;
+        new LivePaceJitterTest(24000,1f).grid(report?any:0,report?any:0);
+        new LivePaceJitterTest(24000,1.008f).grid(report?any:0,report?any:0);
+        new LivePaceJitterTest(24000,1.03f).grid(report?any:0,report?any:0);
+        new LivePaceJitterTest(21500,1f).grid(report?any:180,report?any:0);
     }
 }

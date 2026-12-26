@@ -53,7 +53,30 @@
   if (!state || state.id !== task.id) {
     if (state && state.release) state.release();
     if (state && state.detach) state.detach();
+    if (state && state.detachRow) state.detachRow();
     state = window.__jkSwitch = {id:task.id, clicked:false, tab:false, reset:false};
+  }
+  // Every early return (wrong row, buffering, media error...) breaks the
+  // sequence. Sample only at the ordinary Android polls, never per frame.
+  var previousFrames = state.frames;
+  state.frames = null;
+  function videoStopped(video) {
+    if (!task.playing || video.seeking || video.readyState < 3 || document.hidden ||
+        typeof video.getVideoPlaybackQuality !== 'function') return false;
+    try {
+      var q = video.getVideoPlaybackQuality();
+      var count = q.totalVideoFrames - q.droppedVideoFrames;
+      if (!isFinite(count) || count <= 0 || q.droppedVideoFrames < 0) return false;
+      var media = video.currentSrc || video.src || '';
+      var prior = previousFrames;
+      var sample = state.frames = {video:video,media:media,count:count,time:video.currentTime};
+      if (!prior || prior.video !== video || prior.media !== media ||
+          count < prior.count || sample.time < prior.time) return false;
+      // Some TV WebViews export a constant counter. Trust it only after
+      // observing progress on this exact element and media source.
+      sample.working = prior.working || count > prior.count;
+      return sample.working && count === prior.count;
+    } catch (unsupported) { return false; }
   }
   // A live manifest can extend beyond downloaded frames. Never cross a hole
   // or treat the forward buffer as a measurement of broadcast wall-clock lag.
@@ -195,14 +218,19 @@
     return span && span.firstChild ? span.firstChild.textContent.trim() : '';
   }
   function selectRow(row, video) {
+    if (state.detachRow) state.detachRow();
     state.clicked = true;
     state.previous = video;
     if (video) {
       video.muted = true;
       var reset = function () {
         state.reset = true;
+        state.detachRow();
+      };
+      state.detachRow = function () {
         video.removeEventListener('emptied',reset);
         video.removeEventListener('loadstart',reset);
+        state.detachRow = null;
       };
       video.addEventListener('emptied',reset);
       video.addEventListener('loadstart',reset);
@@ -252,7 +280,10 @@
     }
     state.wasSelected = true;
     if (state.clicked && state.previous === vid && !state.reset) return -3;
-    if (state.clicked && (state.reset || (vid && state.previous !== vid))) state.previous = null;
+    if (state.clicked && (state.reset || (vid && state.previous !== vid))) {
+      if (state.detachRow) state.detachRow();
+      state.previous = null;
+    }
     if (state.clicked && state.previous && !vid) return -3;
   }
   var holder = shanxi ? document.getElementById('showplayerbox') :
@@ -371,6 +402,13 @@
     return v.currentSrc || v.src || v.readyState >= 1 ? -5 : waiting;
   }
   var current = Math.round(v.currentTime * 1000);
+  if (videoStopped(v)) {
+    // Audio can continue to drive currentTime. Stop our own boost now,
+    // then let Android confirm a sustained freeze before reloading.
+    if (state.release) state.release();
+    if (state.live) state.live.until = performance.now()+90000;
+    return -14;
+  }
   if (task.confirm && !task.playing) {
     if (!(state.first >= 0 && current > state.first)) {
       state.first = current;
@@ -383,6 +421,7 @@
   if ((ysp || mango || cctv) && state.activeVideo !== v) {
     state.activeVideo = v;
     state.suspend = function () {
+      state.frames = null;
       if (state.pendingEnd) state.pendingEnd.clear();
       if (state.release) state.release();
       var left = performance.now(), pos = v.currentTime, live = state.live;

@@ -17,3 +17,22 @@ if (Test-Path -LiteralPath '.tools/android-35/android.jar') {
     & java.exe -classpath 'build/test;.tools/android-35/android.jar' cn.jiankan.livetv.TvPageTest
     if ($LASTEXITCODE -ne 0) { throw 'TV page tests failed' }
 }
+if (Test-Path -LiteralPath '.tools/media3/media3-exoplayer-1.5.1.jar') {
+    # Test doubles shadow only Android services and the HTTP transport.
+    # Keep them out of the app and the other test classes.
+    $media = '.tools/media3/*;.tools/android-35/android.jar'
+    $fixtures = Get-ChildItem -Path tests/media/*.java | ForEach-Object { $_.FullName }
+    $players = 'OpeningPlaylist','LivePace','GuardedSpeed' | ForEach-Object { "app/src/cn/jiankan/livetv/$_.java" }
+    & javac.exe -encoding UTF-8 --release 8 -classpath $media -d build/test-media @players @fixtures
+    if ($LASTEXITCODE -ne 0) { throw 'Media3 fixture compilation failed' }
+    & java.exe -classpath "build/test-media;$media" cn.jiankan.livetv.OpeningPlaylistTest
+    if ($LASTEXITCODE -ne 0) { throw 'Manifest loading checks failed' }
+    & java.exe -classpath "build/test-media;$media" cn.jiankan.livetv.SpeedControlTest
+    if ($LASTEXITCODE -ne 0) { throw 'Playback speed checks failed' }
+    & java.exe -classpath "build/test-media;$media" cn.jiankan.livetv.SpeedControlTest --variable
+    if ($LASTEXITCODE -ne 0) { throw 'Variable download speed checks failed' }
+    & java.exe -classpath "build/test-media;$media" cn.jiankan.livetv.SpeedControlTest --recovery
+    if ($LASTEXITCODE -ne 0) { throw 'Post-outage latency checks failed' }
+    & java.exe -classpath "build/test-media;$media" cn.jiankan.livetv.SpeedControlTest --recovery --independent
+    if ($LASTEXITCODE -ne 0) { throw 'Independent post-outage latency checks failed' }
+}

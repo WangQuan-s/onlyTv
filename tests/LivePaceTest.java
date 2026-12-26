@@ -54,9 +54,11 @@ public final class LivePaceTest {
         expect(1,delayed.adjust(81099,24000,11000,1,true,false));
         expect(1.02f,delayed.adjust(81100,24000,11000,1,true,false));
         expect(1,delayed.adjust(81200,21000,11000,1,true,false));
-        simulate(1f,6600);
-        simulate(1.008f,6600);
-        simulate(1f,8000);
+        simulate(1f,6000,20500);
+        simulate(1f,6600,20800);
+        simulate(1.008f,6600,20800);
+        simulate(1f,8000,22200);
+        simulate(1.03f,9000,23200);
         if (LivePace.retry(0,2500)!=0 || LivePace.retry(1500,-1)!=1500 ||
                 LivePace.retry(1500,1300)!=650 || LivePace.retry(1000,900)!=350 ||
                 LivePace.retry(500,2400)!=500 || LivePace.retry(250,0)!=250)
@@ -68,9 +70,9 @@ public final class LivePaceTest {
         System.out.println("Passed catch-up, low buffer, stall and handover checks.");
     }
 
-    // One complete segment every 10 s. Model the player returning to
-    // normal speed at 21 s. This is not a measurement on a TV.
-    private static void simulate(float playerRate,int age) {
+    // One complete segment every 10 s. These are simulated delivery
+    // times, not measurements on a TV.
+    private static void simulate(float playerRate,int age,int target) {
         LivePace session = new LivePace();
         double offset = 24000;
         int reached = -1;
@@ -79,22 +81,17 @@ public final class LivePaceTest {
             long lag = Math.round(offset);
             long buffer = lag-age-t%10000;
             minimumBuffer = Math.min(minimumBuffer,buffer);
-            if (reached < 0 && lag <= 21000) reached = t;
+            if (reached < 0 && lag <= target) reached = t;
             float normal = lag>21000 ? playerRate : 1f;
             float rate = session.adjust(t,lag,buffer,normal,true,false);
-            if (rate>1.0201f || rate<1 || (rate>normal && (buffer<6000 || lag<=21000)))
+            if (rate>Math.max(normal,1.0201f) || rate<1 || (rate>normal && (buffer<6000 || lag<=target)))
                 throw new AssertionError("Unsafe catch-up");
             offset -= (rate-1)*100;
         }
         System.out.println("Synthetic 240s stream at "+playerRate+"x, age "+age+"ms, initial 24000ms -> "
             +Math.round(offset)+"ms, reached target at "+reached+"ms, minimum buffer "+minimumBuffer+"ms");
-        if (age == 8000) {
-            if (Math.round(offset) != 21874 || minimumBuffer < 3900)
-                throw new AssertionError("Late delivery lost reserve");
-            return;
-        }
-        if (reached < 0 || reached > 200000 || minimumBuffer < 4000)
+        if (reached < 0 || reached > 210000 || minimumBuffer < 4200)
             throw new AssertionError("Slow or unsafe recovery");
-        if (offset<20998 || offset>21001) throw new AssertionError("Unexpected offset "+offset);
+        if (Math.abs(offset-target)>3) throw new AssertionError("Unexpected offset "+offset);
     }
 }

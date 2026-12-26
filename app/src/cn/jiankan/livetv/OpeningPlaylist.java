@@ -4,8 +4,10 @@ import android.net.Uri;
 import android.os.SystemClock;
 import android.util.Log;
 import androidx.media3.common.C;
+import androidx.media3.common.PlaybackException;
 import androidx.media3.datasource.ByteArrayDataSource;
 import androidx.media3.datasource.DataSource;
+import androidx.media3.datasource.DataSourceException;
 import androidx.media3.datasource.DataSourceInputStream;
 import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.datasource.DataSpec;
@@ -16,6 +18,7 @@ import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InterruptedIOException;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.*;
@@ -33,54 +36,103 @@ final class OpeningPlaylist extends DefaultLoadErrorHandlingPolicy implements Hl
     private final long began = SystemClock.elapsedRealtime();
     private final FutureTask<byte[]> first;
     private volatile DataSpec opening;
+    private volatile boolean closed;
+    private volatile FutureTask<byte[]> checking;
     private int lastStatus;
+    // A frame timeout can win the race against Media3's final error.
+    // Track only outstanding retries in this session, never error history.
+    private final Map<Long,Integer> retrying = new HashMap<>();
+    private static final int CONNECTION = -1;
 
     OpeningPlaylist(String address) {
         http = new DefaultHttpDataSource.Factory().setConnectTimeoutMs(2300).setReadTimeoutMs(3200);
         uri = Uri.parse(address);
         first = new FutureTask<>(this::fetch);
         try { WORKERS.execute(first); }
-        catch (RejectedExecutionException busy) { cancel(); }
+        catch (RejectedExecutionException busy) { first.cancel(false); }
     }
     boolean matches(String address) {
-        return uri.toString().equals(address) && SystemClock.elapsedRealtime()-began<1200;
+        return !closed && uri.toString().equals(address) && SystemClock.elapsedRealtime()-began<1200;
     }
-    void cancel() { first.cancel(true); }
+    void cancel() {
+        closed = true;
+        first.cancel(true);
+        FutureTask<byte[]> retry = checking;
+        if (retry != null) retry.cancel(true);
+    }
 
     private static boolean rejected(int code) {
         return code == 401 || code == 403 || code == 404 || code == 410 || code == 429;
     }
 
+    static boolean networkCode(int code) {
+        return code == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
+            code == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT;
+    }
+
+    static boolean connectionError(int status) {
+        return status == CONNECTION || status == 408 || status == 500 ||
+            status == 502 || status == 503 || status == 504;
+    }
+
+    synchronized int pendingFailure() {
+        if (closed) return 0;
+        int result = 0;
+        for (int status : retrying.values()) {
+            // Never treat a refusal or rate limit as a reason to reconnect.
+            if (status == 429) return status;
+            if (result == 0 || !connectionError(status)) result = status;
+        }
+        return result;
+    }
+
+    @Override public synchronized void onLoadTaskConcluded(long id) {
+        retrying.remove(id);
+    }
+
     // Media3 reuses the same DataSpec for retries of one opening task. Avoid
     // spending the startup budget on a repeatedly rejected channel. Once the
     // manifest opens, all refreshes and all video chunks use the stock policy.
-    @Override public long getRetryDelayMsFor(LoadErrorInfo error) {
-        if (error.mediaLoadData.dataType == C.DATA_TYPE_MANIFEST &&
+    @Override public synchronized long getRetryDelayMsFor(LoadErrorInfo error) {
+        if (closed) return C.TIME_UNSET;
+        long id = error.loadEventInfo.loadTaskId;
+        retrying.remove(id);
+        int type = error.mediaLoadData.dataType;
+        int code = error.exception instanceof HttpDataSource.InvalidResponseCodeException
+            ? ((HttpDataSource.InvalidResponseCodeException)error.exception).responseCode : 0;
+        if (type == C.DATA_TYPE_MANIFEST &&
                 error.loadEventInfo.dataSpec == opening && uri.equals(error.loadEventInfo.uri)) {
-            int code = error.exception instanceof HttpDataSource.InvalidResponseCodeException
-                ? ((HttpDataSource.InvalidResponseCodeException)error.exception).responseCode : 0;
             int previous = lastStatus;
             lastStatus = code;
             if (code == 429 || (code == previous && error.errorCount > 1 && rejected(code)))
                 return C.TIME_UNSET;
         } else lastStatus = 0;
-        return super.getRetryDelayMsFor(error);
+        long delay = super.getRetryDelayMsFor(error);
+        if (delay != C.TIME_UNSET && (type == C.DATA_TYPE_MEDIA || type == C.DATA_TYPE_MANIFEST)) {
+            if (code != 0) retrying.put(id,code);
+            else if (error.exception instanceof DataSourceException &&
+                    networkCode(((DataSourceException)error.exception).reason)) retrying.put(id,CONNECTION);
+        }
+        return delay;
     }
 
     // A repeated, late media snapshot may be just ahead of publication.
     // Use the same small, bounded fetch. Only the station's original URL
     // qualifies. The HLS loader thread never waits for a slow retry.
     byte[] recheck(Uri requested, long waitMs) throws InterruptedException {
-        if (!uri.equals(requested)) return null;
+        if (closed || !uri.equals(requested)) return null;
         Thread.sleep(waitMs);
         FutureTask<byte[]> retry = new FutureTask<>(this::fetch);
+        checking = retry;
         try {
+            if (closed) return null;
             WORKERS.execute(retry);
             return retry.get(700,TimeUnit.MILLISECONDS);
-        } catch (ExecutionException | RejectedExecutionException | TimeoutException unavailable) {
+        } catch (CancellationException | ExecutionException | RejectedExecutionException | TimeoutException unavailable) {
             return null;
         } finally {
             retry.cancel(true);
+            checking = null;
         }
     }
 
@@ -111,6 +163,7 @@ final class OpeningPlaylist extends DefaultLoadErrorHandlingPolicy implements Hl
             private DataSource active = normal;
             private boolean used;
             @Override public long open(DataSpec spec) throws IOException {
+                if (closed) throw new InterruptedIOException();
                 active = normal;
                 if (!used && uri.equals(spec.uri) && spec.httpMethod==DataSpec.HTTP_METHOD_GET &&
                         spec.position==0 && spec.uriPositionOffset==0 && spec.length==C.LENGTH_UNSET &&
@@ -144,7 +197,10 @@ final class OpeningPlaylist extends DefaultLoadErrorHandlingPolicy implements Hl
                     }
                 }
                 used = true;
-                cancel();
+                // A full worker pool may skip the optional prefetch. A
+                // cancelled tune must never fall through to a second GET.
+                first.cancel(true);
+                if (closed) throw new InterruptedIOException();
                 long length = active.open(spec);
                 opening = null;
                 return length;

@@ -48,6 +48,14 @@ public final class Host119 {
         require(tv.dispatchKeyEvent(new KeyEvent(t,t+hold,ACTION_UP,key,0)),"Unhandled up event");
     }
     private static void tap(int key){ press(key,0); }
+    private static long beginOk(){
+        long t=SystemClock.uptimeMillis();
+        tv.dispatchKeyEvent(new KeyEvent(t,t,ACTION_DOWN,KEYCODE_DPAD_CENTER,0));
+        return t;
+    }
+    private static void releaseOk(long t){
+        tv.dispatchKeyEvent(new KeyEvent(t,SystemClock.uptimeMillis(),ACTION_UP,KEYCODE_DPAD_CENTER,0));
+    }
     private static long beginDown(){
         long t=SystemClock.uptimeMillis();
         tv.dispatchKeyEvent(new KeyEvent(t,t,ACTION_DOWN,KEYCODE_DPAD_DOWN,0));
@@ -141,7 +149,7 @@ public final class Host119 {
         java.util.Random random=new java.util.Random(20261225);
         int expected=0;
         int inputs=0;
-        for(int pass=0;pass<2*list.count()+200;pass++){
+        for(int pass=0;pass<2*list.count()+1000;pass++){
             boolean single=pass<2*list.count();
             for(int n=0;n<(single?1:50);n++){
                 boolean down=single?pass<list.count():random.nextInt(4)!=0;
@@ -160,7 +168,7 @@ public final class Host119 {
             require(guide.mode==Guide.PLAYING && player.starts.size()==count,"Late tune in burst "+pass);
             require(Handler.pending()==1,"Callback buildup in burst "+pass);
         }
-        System.out.println("  Remote inputs "+inputs+" on "+list.count()+" channels");
+        System.out.println("  Remote inputs "+inputs+" on "+list.count()+" channels, "+(player.starts.size()-1)+" starts");
     }
     private static void check(String name,Runnable test) {
         try {
@@ -315,6 +323,45 @@ public final class Host119 {
                 long t=holdDuringLoad();waitMs(800);starts(1,2,3,5);
                 repeatDown(t,3);release(t,false);waitMs(1000);starts(1,2,3,5);
             });
+            check("A new OK press has its own 800ms deadline",()->{
+                beginOk();waitMs(680);long newer=beginOk();waitMs(150);
+                require(!pad.active()&&!guide.menu,"Inherited old long press");
+                releaseOk(newer);waitMs(1000);
+                require(guide.menu&&!pad.active(),"Short OK did not open the guide");
+            });
+            check("Old OK release after focus loss cannot cut short a new hold",()->{
+                long old=beginOk();waitMs(100);tv.onWindowFocusChanged(false);
+                tv.onWindowFocusChanged(true);long newer=beginOk();waitMs(100);releaseOk(old);
+                require(!guide.menu&&!pad.active(),"Delayed OK selected too early");
+                waitMs(700);releaseOk(newer);
+                require(pad.active()&&pad.digits().isEmpty(),"New press did not open a clean keypad");
+            });
+            check("Delayed long OK release cannot enter the keypad",()->{
+                long old=beginOk();waitMs(850);back();long newer=beginOk();waitMs(30);releaseOk(old);
+                releaseOk(newer);require(guide.menu&&!pad.active(),"Old long OK reopened keypad");
+            });
+            check("Back cancels loading repeats before leaving the selected station",()->{
+                long t=holdDuringLoad();back();release(t,false);waitMs(1000);
+                starts(1,2,3,3);player.ready();back();starts(1,2,3,3,1);
+            });
+            check("Guide opened during loading dismisses unconfirmed repeats",()->{
+                long t=holdDuringLoad();tap(KEYCODE_DPAD_CENTER);release(t,false);waitMs(1000);
+                starts(1,2,3,3);
+                require(guide.menu,"Late release closed guide");
+                tap(KEYCODE_DPAD_CENTER);starts(1,2,3,3);
+            });
+            check("A single digit during loading takes priority over a held row",()->{
+                long t=holdDuringLoad();digit(2);waitMs(850);release(t,false);
+                starts(1,2,3,3);digit(1);starts(1,2,3,3,21);
+            });
+            check("Touch keeps the guide on the last committed loading station",()->{
+                long t=holdDuringLoad();phoneTap(1200,540);waitMs(900);release(t,false);
+                starts(1,2,3,3);require(guide.menu,"Lost touch selection");
+            });
+            check("Swipe after interrupted loading hold advances one station",()->{
+                long t=holdDuringLoad();tv.swipe(1);release(t,false);waitMs(1000);
+                starts(1,2,3,4);
+            });
         }
         check("Canceled release while loading discards repeated steps",()->{
             long t=holdDuringLoad();release(t,true);waitMs(1200);
@@ -345,6 +392,18 @@ public final class Host119 {
             burst(200,200,200);starts(1,2,5);
             player.ready();back();starts(1,2,5,1);
         });
+        if (!baseline) {
+            check("A short interval inside an uneven burst skips the intermediate station",()->{
+                burst(240,110,180);starts(1,2,5);
+                player.ready();back();starts(1,2,5,1);
+            });
+            check("One tap after an uneven burst keeps the normal deadline",()->{
+                burst(240,110,180);player.ready();
+                tap(KEYCODE_DPAD_DOWN);waitMs(54);
+                require(player.starts.get(player.starts.size()-1)==5,"early single tap");
+                waitMs(1);require(player.starts.get(player.starts.size()-1)==6,"late single tap");
+            });
+        }
         check("Four variable taps 100/170/210ms apart",()->{
             burst(100,170,210);
             if(baseline)starts(1,2,3,5);else starts(1,2,5);

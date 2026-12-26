@@ -13,6 +13,7 @@ import java.util.regex.*;
 final class LivePlayer {
     interface Listener {
         void onLoading(int source, boolean backup);
+        long remainingTuneMs();
         void onPlaying(int source);
         void onRestoring();
         void onFailure(boolean engineMissing);
@@ -57,9 +58,10 @@ final class LivePlayer {
     private boolean playing, reconnected;
     // Preserve some of the overall tune time for the second web route.
     private static final long EMPTY_PAGE_MS = 8000;
+    private static final long BACKUP_WINDOW_MS = 5500;
     // Only retry a same-page switch before the page has attached the new stream.
     private static final long SWITCH_TIMEOUT_MS = 12000;
-    private int pendingProbe;
+    private int pendingProbe, pageGeneration;
     private final WebRecovery webRecovery = new WebRecovery();
     boolean automaticRetryBlocked() { return rateLimited || webRecovery.exhausted(); }
     private static final long STALL_TIMEOUT_MS = 17000;
@@ -181,6 +183,12 @@ final class LivePlayer {
             }
         });
     }
+    private void cancelPageFetch() {
+        if (startingPage != null) {
+            startingPage.cancel();
+            startingPage = null;
+        }
+    }
     void stop() {
         ++generation;
         tryingWarm = false;
@@ -191,10 +199,7 @@ final class LivePlayer {
         nativeActive = false;
         pausedAt = 0;
         timer.removeCallbacksAndMessages(null);
-        if (startingPage != null) {
-            startingPage.cancel();
-            startingPage = null;
-        }
+        cancelPageFetch();
         WebView old = view;
         view = null;
         if (old != null) {
@@ -384,6 +389,8 @@ final class LivePlayer {
     @SuppressLint("SetJavaScriptEnabled")
     private void launch(boolean keep) {
         final int id = ++generation;
+        pageGeneration = id;
+        cancelPageFetch();
         source = (first + attempt) % station.pages.length;
         String url = station.pages[source];
         final Uri entry = Uri.parse(url);
@@ -500,11 +507,15 @@ final class LivePlayer {
             }
             @Override public boolean onRenderProcessGone(WebView w, RenderProcessGoneDetail detail) {
                 if (view == w) {
+                    // A reused view can receive the former client's callback.
+                    // The renderer belongs to the view, not the old row.
+                    int owner = pageGeneration;
                     timer.removeCallbacksAndMessages(null);
+                    cancelPageFetch();
                     layer.removeView(w);
                     view = null;
                     w.destroy();
-                    timer.post(() -> { if (id == generation) next(); });
+                    timer.post(() -> { if (owner == generation) next(); });
                 }
                 return true;
             }
@@ -529,13 +540,27 @@ final class LivePlayer {
         @Override public void run() {
             if (view == null) return;
             long now = SystemClock.elapsedRealtime();
-            long stallLimit = autoHd ? 8000 : STALL_TIMEOUT_MS;
+            // Even the HD route must allow the frame counter its full
+            // confirmation window. A completely silent page is still bounded.
+            long stallLimit = autoHd && !webRecovery.checkingFrames() ? 8000 : STALL_TIMEOUT_MS;
             // Give an attached decoder time to render. Don't wait out an
             // empty HD page when CCTV-1 has an independent backup.
             // The activity owns the overall deadline. These shorter limits
             // only decide when to try another route within that deadline.
             long startLimit = Long.MAX_VALUE;
             boolean dual = station.no == 1 && station.pages.length > 1;
+            // The direct attempt and both pages share one activity deadline.
+            // Finding a source is not proof that it can produce frames. Give
+            // the first page a fair try, but leave a usable second attempt.
+            if (!playing && !tryingWarm && attempt == 0 && station.pages.length > 1 &&
+                    now-selectionStart >= 5000 && (!sawFrame || now-lastMotion >= 1800)) {
+                long remaining = listener.remainingTuneMs();
+                if (remaining > 0 && remaining <= BACKUP_WINDOW_MS) {
+                    trace("reserve backup");
+                    next();
+                    return;
+                }
+            }
             if (station.no == 43 && retryStartup && !attached) startLimit = 10000;
             if (dual) {
                 if (attempt == 0) startLimit = attached ? 18000 : pageReady ? 15500 : 10500;
@@ -567,7 +592,7 @@ final class LivePlayer {
                 try {
                     long t = Long.parseLong(result);
                     if ((playing || t >= 0) && webRecovery.frozen(t,lastTime,SystemClock.elapsedRealtime())) {
-                        trace("confirmed stall");
+                        trace(t == -14 ? "video frames stalled" : "confirmed stall");
                         failed(id);
                         return;
                     }

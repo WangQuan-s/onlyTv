@@ -1,8 +1,9 @@
 """Exercise onlyTv's own guide and key handling on a Java 17+ host.
 
 Run python -B host119/run.py <onlyTv directory>. No Android device, SDK,
-network, password or signing key is used. This tests state and timing, not
-actual rendering/decoding, system scheduling, or wall-clock latency.
+network, password or signing key is used by default. The optional --native
+suite needs the local Android and Media3 jars from the build. Tests cover
+state and timing. Rendering, decoding and system scheduling are simulated.
 """
 from __future__ import annotations
 import argparse
@@ -266,6 +267,7 @@ import java.util.*;
 final class LivePlayer {
     interface Listener {
         void onLoading(int page,boolean backup);
+        default long remainingTuneMs() { return 0; }
         void onPlaying(int page);
         void onRestoring();
         void onFailure(boolean missing);
@@ -320,6 +322,7 @@ def main():
     parser.add_argument("root", type=Path, nargs="?", default=Path.cwd())
     parser.add_argument("--baseline", action="store_true", help="Verify known 1.18 behavior before patching")
     parser.add_argument("--routes", action="store_true", help="Run the real route and reconnection logic")
+    parser.add_argument("--native", action="store_true", help="Exercise the direct player frame timeout")
     args = parser.parse_args()
     root = args.root.resolve()
     sources = root / "app/src/cn/jiankan/livetv"
@@ -328,7 +331,21 @@ def main():
         core.append("TapCadence")
     stubs = STUBS.copy()
     suite = "Host119"
-    if args.routes:
+    libraries = []
+    fixtures = []
+    if args.native:
+        if args.baseline or args.routes:
+            parser.error("Run --native separately against the current source tree")
+        import native_stubs
+        suite = "Watchdog"
+        core = ["DirectPlayer", "OpeningPlaylist", "LivePace", "GuardedSpeed"]
+        stubs = {n: STUBS[n] for n in ("android.os.Looper", "android.os.Handler", "android.os.SystemClock")}
+        stubs.update(native_stubs.STUBS)
+        fixtures = [HERE.parent / "media" / (name + ".java") for name in ("Uri", "DefaultHttpDataSource", "Log")]
+        libraries = [root / ".tools/android-35/android.jar", *sorted((root / ".tools/media3").glob("*.jar"))]
+        if len(libraries)<2 or not libraries[0].is_file():
+            parser.error("--native needs the local Android and Media3 jars from the build")
+    elif args.routes:
         if args.baseline:
             parser.error("--routes requires the current source tree")
         import web_stubs
@@ -336,7 +353,7 @@ def main():
         del stubs[PACKAGE + ".LivePlayer"]
         stubs.update(web_stubs.STUBS)
         core.extend(["LivePlayer","GuidePage","WebRecovery","WebFallback"])
-    files = [sources / (name + ".java") for name in core] + [HERE / (suite + ".java")]
+    files = [sources / (name + ".java") for name in core] + [HERE / (suite + ".java")] + fixtures
     for path in [*files, root / "app/assets/channels.tsv", root / "app/assets/screen.js"]:
         if not path.is_file():
             parser.error(f"Missing required file: {path}")
@@ -359,10 +376,11 @@ def main():
         if not (Path(java).resolve().parents[1] / "lib/ct.sym").is_file():
             print("No ct.sym. Checking Java 8 source and bytecode only.", flush=True)
             release = ["-source", "8", "-target", "8", "-Xlint:-options"]
+        cp = os.pathsep.join(map(str, [output, *libraries]))
         subprocess.run([java, "-m", "jdk.compiler/com.sun.tools.javac.Main",
-                        "-encoding", "UTF-8", *release, "-d", str(output),
+                        "-encoding", "UTF-8", *release, "-classpath", cp, "-d", str(output),
                         *map(str, files)], check=True, cwd=root)
-        subprocess.run([java, "-Dfile.encoding=UTF-8", "-cp", str(output),
+        subprocess.run([java, "-Dfile.encoding=UTF-8", "-cp", cp,
                         PACKAGE + "." + suite, *(["--baseline"] if args.baseline else [])],
                        check=True, cwd=root)
 

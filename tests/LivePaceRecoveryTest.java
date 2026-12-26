@@ -78,8 +78,47 @@ public final class LivePaceRecoveryTest {
         expect(1f,p.adjust(17000,21880,9000,1.03f,true,false));
     }
 
+    private static void deliveryChecks() {
+        for (int transfer : new int[]{0,600,2000,3200}) {
+            LivePace p = new LivePace();
+            for (int t=0; t<=20000+transfer; t+=100) {
+                int within = t%10000;
+                int published = t-within;
+                if (t>=10000 && within<transfer) published -= 10000-10000*within/transfer;
+                int buffer = 13500-t+published;
+                float rate = p.adjust(t,21500,buffer,1f,true,false);
+                if (t==10000+transfer) expect(1f,rate); // One shortage is insufficient.
+                if (t==20000+transfer) expect(.985f,rate);
+            }
+            // End the slowdown as soon as the reserve has been restored.
+            for (int i=1; i<=4; i++) {
+                int offset = 21500+i*175;
+                expect(i==4 ? 1f : .985f,p.adjust(20000+transfer+i*100,offset,
+                    offset-8000-transfer-i*100,1f,true,false));
+            }
+        }
+        for (String kind : new String[]{"healthy","untrusted","gap","seek","slow","stall","cctv1","late"}) {
+            LivePace p = new LivePace();
+            float rate = 0;
+            for (int t=0; t<=20000; t+=100) {
+                if (kind.equals("gap") && t>=15000 && t<16000) continue;
+                if (kind.equals("late") && t==15000) p.late(t);
+                if (kind.equals("stall") && t==15000) p.stall(t);
+                int offset = kind.equals("seek") && t==15000 ? 23000 : 21500;
+                int age = kind.equals("healthy") ? 7000 : 8000;
+                int buffer = offset-age-t%10000;
+                if (kind.equals("slow") && t>=10000 && t<17000) buffer -= 10000-10*(t-10000)/7;
+                rate = p.adjust(t,offset,buffer,1f,!(kind.equals("untrusted") && t==15000),kind.equals("cctv1"));
+            }
+            if (kind.equals("late")) expect(.985f,rate);
+            else if (kind.equals("cctv1")) expect(1.02f,rate);
+            else expect(1f,rate);
+        }
+    }
+
     public static void main(String[] args) {
         refillChecks();
+        deliveryChecks();
         for (boolean cctv1 : new boolean[]{false,true}) {
             float catchUp = cctv1 ? 1.03f : 1.02f;
             LivePace p = settled(cctv1);

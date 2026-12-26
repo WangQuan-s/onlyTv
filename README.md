@@ -2,9 +2,9 @@
 
 给长辈用的 Android 电视直播应用。第一次打开播放央视一套，以后自动回到上次看过的频道。用方向键和确定键就能选台，无需数字键或手动选择画质。
 
-**[下载已发布的安装包](https://github.com/WangQuan-s/onlyTv/releases/latest)**　·　[打印遥控器指南](output/pdf/onlyTv-遥控器指南.pdf)　·　[打印大字频道表（A4）](output/pdf/onlyTv-大字频道表.pdf)
+**[下载 onlyTv 1.23 安装包](https://github.com/WangQuan-s/onlyTv/raw/apk-v1.23/onlyTv-1.23.apk)**　·　[打印遥控器指南](output/pdf/onlyTv-遥控器指南.pdf)　·　[打印大字频道表（A4）](output/pdf/onlyTv-大字频道表.pdf)
 
-**1.20 更新**　保留 53 个频道、画质和菜单。识别到长按连续换台后，松手立即提交选中的台。已播频道断线时，应用会保留网络故障记录并尝试重连。缓冲充足时可继续缩短部分直连台的直播时差。详见[本版说明和验证范围](docs/PLAYBACK.md)。
+**1.23 版**　保留 53 个频道、台号、画质和菜单。忽快忽慢地连续按换台键时，减少中间台的重复加载。有两条网页线路的频道，如果第一条找到了视频却迟迟没有画面，会给备用线路留出时间。网络恢复稳定后，部分直连频道可以更快追近直播。详见[本版改动、测试结果和限制](docs/PLAYBACK.md)。
 
 **共 53 个频道。** 央视十六套因加载时间较长已移除。看 15 台按下键直接到 17 台，按上键可以切回 15 台。其他台号不变。长按确定键可以用屏幕数字键盘选台，两位数字之间没有时间限制。
 
@@ -33,7 +33,7 @@
 
 ## 安装与更新
 
-1. 在上方发布页的 Assets 中下载 APK，复制到 U 盘。无需下载或解压源码。
+1. 点击上方「下载 onlyTv 1.23 安装包」，把下载的 APK 复制到 U 盘。无需下载或解压源码。
 2. 在支持安装 APK 的电视或电视盒子上，用文件管理器打开 U 盘，选择安装包并按提示安装。已安装本项目同签名旧版时可以直接更新。
 3. 电视联网后打开「onlyTv」。频道表可以按 A4 纵向打印，放在遥控器旁边。
 
@@ -78,16 +78,17 @@ python tools/get_sdk.py
 python tools/build.py
 ```
 
-第一个脚本下载并校验 Android SDK 35 构建依赖。第二个脚本会在首次运行时下载并校验 Media3 1.5.1 等依赖，编译应用并验证签名，生成 `onlyTv-1.20.apk`。组件清单和 Apache 2.0 许可证包含在 APK 内。首次构建会在 `local-keys/` 生成自己的签名材料。请单独备份，勿上传或分享。自行构建的 APK 与发布版签名不同，无法直接覆盖安装发布版。
+第一个脚本下载并校验 Android SDK 35 构建依赖。第二个脚本会在首次运行时下载并校验 Media3 1.5.1 等依赖，编译应用并验证签名，生成 `onlyTv-1.23.apk`。组件清单和 Apache 2.0 许可证包含在 APK 内。首次构建会在 `local-keys/` 生成自己的签名材料。请单独备份，勿上传或分享。自行构建的 APK 与发布版签名不同，无法直接覆盖安装发布版。
 
 ### 测试
 
-以下离线检查覆盖频道导航、屏幕数字键盘、直播起点、网页换台与追赶逻辑、时间戳分析。JavaScript 测试需要 Node.js 18 或更新版本。
+以下离线检查覆盖频道导航、屏幕数字键盘、直播起点、网页换台与追赶逻辑、时间戳分析。完成首次构建后，`test.ps1` 还会使用本地 Media3 依赖检查直播清单、取消、限流和弱网调速。`--native` 同样需要这些依赖，用模拟画面和计时器检查直连超时。JavaScript 测试需要 Node.js 18 或更新版本。
 
 ```powershell
 .\tests\test.ps1
 python tests/host119/run.py .
 python tests/host119/run.py . --routes
+python tests/host119/run.py . --native
 node tests/switch_guard.cjs
 python tests/test_stats_clock.py
 python tests/test_check_streams.py
